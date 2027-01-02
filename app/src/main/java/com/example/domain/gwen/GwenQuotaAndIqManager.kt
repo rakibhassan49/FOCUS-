@@ -229,12 +229,13 @@ class GwenDailyQuotaManager(
  *   * ১৫ বছর পর্যন্ত: 140.0
  *   * ১৬+ বছর: 160.0
  * - পয়েন্ট নিয়ম:
- *   * নতুন শব্দ শেখা: +0.01
  *   * নতুন বাক্য শেখা: +0.05
- *   * গোয়েনের নিজের তৈরি বাক্য অ্যাডমিন অ্যাপ্রুভ: +0.15 | রিজেক্ট: -0.05
- *   * নোটিফিকেশন/মোটিভেশন সফল (সময়ের মধ্যে): +0.20 | বাফার টাইমে: +0.10 | ইগনোর: 0.00 | বারবার ডিসমিস/মিউট: -0.02
+ *   * গোয়েনের নিজের তৈরি বাক্য অ্যাডমিন অনুমোদন: +0.15 | বাতিল: -0.05
+ *   * নোটিফিকেশন/মোটিভেশন সফল (সময়ের মধ্যে): +0.20 | বাফার টাইমে: +0.10 | ইগনোর: -0.02 | বারবার ডিসমিস/মিউট: -0.02
+ *   (শেখা শব্দ ভিত্তিক পয়েন্ট সম্পূর্ণ বাদ দেওয়া হয়েছে।)
  * - কনভার্সন ফর্মুলা: `IQ = (totalPoints * 0.1).coerceIn(0.0, maxIqForAge(ageYears))`
  * - Success Rate (%): `(সফল কাজ ÷ মোট পাঠানো নোটিফিকেশন) × 100`
+ * - স্থায়িত্ব: `resetEpochVersion` অনুযায়ী একবারই ক্লিন রিসেট হবে; এরপর যতবার অ্যাপ আপডেট বা রিইন্সটল হোক, IQ কখনোই ০ হবে না (ক্লাউড Firestore `gwen_brain/meta` থেকেও রিস্টোর হবে)।
  */
 data class GwenPointIqSnapshot(
     val totalPoints: Double = 0.0,
@@ -249,7 +250,9 @@ data class GwenPointIqSnapshot(
     val successfulNotificationsCount: Long = 0L,
     val bufferSuccessCount: Long = 0L,
     val dismissedMuteCount: Long = 0L,
-    val successRatePct: Double = 0.0
+    val ignoredCount: Long = 0L,
+    val successRatePct: Double = 0.0,
+    val resetEpochVersion: Long = GwenPointIqEngine.CLEAN_RESET_VERSION
 )
 
 class GwenPointIqEngine(
@@ -257,8 +260,27 @@ class GwenPointIqEngine(
     private val ageYearsProvider: () -> Int = { GwenAvatarProgressionPolicy.BASE_AGE_YEARS }
 ) {
     private val lock = Any()
-    private val _snapshot = MutableStateFlow(loadLocked(ageYearsProvider()))
+    private val _snapshot = MutableStateFlow(initAndLoadLocked(ageYearsProvider()))
     val snapshot: StateFlow<GwenPointIqSnapshot> = _snapshot.asStateFlow()
+
+    private fun initAndLoadLocked(ageYears: Int): GwenPointIqSnapshot {
+        val p = prefs
+        if (p != null) {
+            val storedVersion = p.getLong(KEY_RESET_VERSION, 0L)
+            if (storedVersion < CLEAN_RESET_VERSION) {
+                val cleared = GwenPointIqSnapshot(
+                    totalPoints = 0.0,
+                    iqScore = 0.0,
+                    ageYears = ageYears,
+                    maxIqForAge = maxIqForAge(ageYears),
+                    resetEpochVersion = CLEAN_RESET_VERSION
+                )
+                persistLocked(cleared)
+                return cleared
+            }
+        }
+        return loadLocked(ageYears)
+    }
 
     fun refresh(ageYears: Int = ageYearsProvider()): GwenPointIqSnapshot = synchronized(lock) {
         val snap = loadLocked(ageYears)
@@ -266,16 +288,12 @@ class GwenPointIqEngine(
         snap
     }
 
-    fun recordWordsLearned(count: Int, ageYears: Int = ageYearsProvider()): GwenPointIqSnapshot {
-        if (count <= 0) return refresh(ageYears)
-        return mutate(ageYears) { cur ->
-            val delta = count * POINTS_NEW_WORD
-            cur.copy(
-                totalPoints = roundFour(max(0.0, cur.totalPoints + delta)),
-                wordsLearnedCount = cur.wordsLearnedCount + count.toLong()
-            )
-        }
-    }
+    /**
+     * শেখা শব্দ সম্পর্কিত পয়েন্ট ও কাউন্টার সম্পূর্ণ বাদ দেওয়া হয়েছে।
+     * ব্যাকওয়ার্ড-কম্প্যাটিবিলিটির জন্য মেথডটি রাখা হয়েছে তবে এটি কোনো পরিবর্তন করে না।
+     */
+    fun recordWordsLearned(count: Int, ageYears: Int = ageYearsProvider()): GwenPointIqSnapshot =
+        refresh(ageYears)
 
     fun recordSentencesLearned(count: Int, ageYears: Int = ageYearsProvider()): GwenPointIqSnapshot {
         if (count <= 0) return refresh(ageYears)
@@ -329,7 +347,12 @@ class GwenPointIqEngine(
         }
 
     fun recordNotificationIgnored(ageYears: Int = ageYearsProvider()): GwenPointIqSnapshot =
-        refresh(ageYears)
+        mutate(ageYears) { cur ->
+            cur.copy(
+                totalPoints = roundFour(max(0.0, cur.totalPoints + POINTS_NOTIF_IGNORED)),
+                ignoredCount = cur.ignoredCount + 1L
+            )
+        }
 
     fun recordNotificationDismissedOrMuted(ageYears: Int = ageYearsProvider()): GwenPointIqSnapshot =
         mutate(ageYears) { cur ->
@@ -338,6 +361,76 @@ class GwenPointIqEngine(
                 dismissedMuteCount = cur.dismissedMuteCount + 1L
             )
         }
+
+    /**
+     * ক্লাউড Firestore `gwen_brain/meta` থেকে IQ ও কাউন্টার রিস্টোর করে,
+     * যাতে অ্যাপ আপডেট বা রিইন্সটল করলেও IQ কখনোই ০ না হয়ে যায়।
+     * শুধু একই `resetEpochVersion`-এ ক্লাউডে বেশি অগ্রগতি থাকলে লোকাল আপডেট করে।
+     */
+    fun syncFromCloudMeta(
+        cloudResetVersion: Long,
+        cloudTotalPoints: Double,
+        cloudSentencesLearned: Long,
+        cloudSelfApproved: Long,
+        cloudSelfRejected: Long,
+        cloudSentNotifs: Long,
+        cloudOkNotifs: Long,
+        cloudBufferOk: Long,
+        cloudDismissedMute: Long,
+        cloudIgnored: Long = 0L,
+        ageYears: Int = ageYearsProvider()
+    ): GwenPointIqSnapshot = synchronized(lock) {
+        if (cloudResetVersion != CLEAN_RESET_VERSION) {
+            return@synchronized loadLocked(ageYears)
+        }
+        val local = loadLocked(ageYears)
+        val cloudActivity = cloudSentNotifs + cloudSentencesLearned + cloudSelfApproved + cloudSelfRejected
+        val localActivity = local.sentNotificationsCount + local.sentencesLearnedCount + local.selfApprovedCount + local.selfRejectedCount
+        val shouldRestore = cloudTotalPoints > local.totalPoints + 0.0001 ||
+            (local.totalPoints == 0.0 && cloudTotalPoints > 0.0) ||
+            cloudActivity > localActivity
+        if (!shouldRestore) return@synchronized local
+        val safePts = cloudTotalPoints.takeIf { it.isFinite() }?.coerceIn(0.0, MAX_TOTAL_POINTS_AT_FACTOR) ?: local.totalPoints
+        val nextSent = max(local.sentNotificationsCount, cloudSentNotifs.coerceAtLeast(0L))
+        val nextOk = max(local.successfulNotificationsCount, cloudOkNotifs.coerceAtLeast(0L))
+        val restored = GwenPointIqSnapshot(
+            totalPoints = roundFour(safePts),
+            iqScore = roundTwo(computeIqFromPoints(safePts, ageYears)),
+            ageYears = ageYears,
+            maxIqForAge = maxIqForAge(ageYears),
+            wordsLearnedCount = 0L,
+            sentencesLearnedCount = max(local.sentencesLearnedCount, cloudSentencesLearned.coerceAtLeast(0L)),
+            selfApprovedCount = max(local.selfApprovedCount, cloudSelfApproved.coerceAtLeast(0L)),
+            selfRejectedCount = max(local.selfRejectedCount, cloudSelfRejected.coerceAtLeast(0L)),
+            sentNotificationsCount = nextSent,
+            successfulNotificationsCount = nextOk,
+            bufferSuccessCount = max(local.bufferSuccessCount, cloudBufferOk.coerceAtLeast(0L)),
+            dismissedMuteCount = max(local.dismissedMuteCount, cloudDismissedMute.coerceAtLeast(0L)),
+            ignoredCount = max(local.ignoredCount, cloudIgnored.coerceAtLeast(0L)),
+            successRatePct = roundOne(computeSuccessRatePct(nextOk, nextSent)),
+            resetEpochVersion = CLEAN_RESET_VERSION
+        )
+        persistLocked(restored)
+        _snapshot.value = restored
+        restored
+    }
+
+    fun forceResetAll(
+        newResetVersion: Long = CLEAN_RESET_VERSION,
+        ageYears: Int = ageYearsProvider()
+    ): GwenPointIqSnapshot = synchronized(lock) {
+        val cleared = GwenPointIqSnapshot(
+            totalPoints = 0.0,
+            iqScore = 0.0,
+            ageYears = ageYears,
+            maxIqForAge = maxIqForAge(ageYears),
+            wordsLearnedCount = 0L,
+            resetEpochVersion = newResetVersion
+        )
+        persistLocked(cleared)
+        _snapshot.value = cleared
+        cleared
+    }
 
     private fun mutate(ageYears: Int, transform: (GwenPointIqSnapshot) -> GwenPointIqSnapshot): GwenPointIqSnapshot =
         synchronized(lock) {
@@ -352,7 +445,9 @@ class GwenPointIqEngine(
                 iqScore = roundTwo(computedIq),
                 ageYears = ageYears,
                 maxIqForAge = maxIq,
-                successRatePct = roundOne(rate)
+                wordsLearnedCount = 0L,
+                successRatePct = roundOne(rate),
+                resetEpochVersion = CLEAN_RESET_VERSION
             )
             persistLocked(finalSnap)
             _snapshot.value = finalSnap
@@ -369,7 +464,9 @@ class GwenPointIqEngine(
                 iqScore = roundTwo(computeIqFromPoints(pts, ageYears)),
                 ageYears = ageYears,
                 maxIqForAge = maxIq,
-                successRatePct = roundOne(computeSuccessRatePct(cur.successfulNotificationsCount, cur.sentNotificationsCount))
+                wordsLearnedCount = 0L,
+                successRatePct = roundOne(computeSuccessRatePct(cur.successfulNotificationsCount, cur.sentNotificationsCount)),
+                resetEpochVersion = CLEAN_RESET_VERSION
             )
         }
         val pts = java.lang.Double.longBitsToDouble(p.getLong(KEY_TOTAL_POINTS_BITS, java.lang.Double.doubleToRawLongBits(0.0)))
@@ -381,7 +478,7 @@ class GwenPointIqEngine(
             iqScore = roundTwo(computeIqFromPoints(pts, ageYears)),
             ageYears = ageYears,
             maxIqForAge = maxIq,
-            wordsLearnedCount = p.getLong(KEY_WORDS_COUNT, 0L).coerceAtLeast(0L),
+            wordsLearnedCount = 0L,
             sentencesLearnedCount = p.getLong(KEY_SENTENCES_COUNT, 0L).coerceAtLeast(0L),
             selfApprovedCount = p.getLong(KEY_SELF_APPROVED, 0L).coerceAtLeast(0L),
             selfRejectedCount = p.getLong(KEY_SELF_REJECTED, 0L).coerceAtLeast(0L),
@@ -389,14 +486,17 @@ class GwenPointIqEngine(
             successfulNotificationsCount = ok,
             bufferSuccessCount = p.getLong(KEY_BUFFER_OK, 0L).coerceAtLeast(0L),
             dismissedMuteCount = p.getLong(KEY_DISMISS_MUTE, 0L).coerceAtLeast(0L),
-            successRatePct = roundOne(computeSuccessRatePct(ok, sent))
+            ignoredCount = p.getLong(KEY_IGNORED_COUNT, 0L).coerceAtLeast(0L),
+            successRatePct = roundOne(computeSuccessRatePct(ok, sent)),
+            resetEpochVersion = p.getLong(KEY_RESET_VERSION, CLEAN_RESET_VERSION)
         )
     }
 
     private fun persistLocked(s: GwenPointIqSnapshot) {
         prefs?.edit()
+            ?.putLong(KEY_RESET_VERSION, s.resetEpochVersion)
             ?.putLong(KEY_TOTAL_POINTS_BITS, java.lang.Double.doubleToRawLongBits(s.totalPoints))
-            ?.putLong(KEY_WORDS_COUNT, s.wordsLearnedCount)
+            ?.putLong(KEY_WORDS_COUNT, 0L)
             ?.putLong(KEY_SENTENCES_COUNT, s.sentencesLearnedCount)
             ?.putLong(KEY_SELF_APPROVED, s.selfApprovedCount)
             ?.putLong(KEY_SELF_REJECTED, s.selfRejectedCount)
@@ -404,23 +504,27 @@ class GwenPointIqEngine(
             ?.putLong(KEY_OK_NOTIFS, s.successfulNotificationsCount)
             ?.putLong(KEY_BUFFER_OK, s.bufferSuccessCount)
             ?.putLong(KEY_DISMISS_MUTE, s.dismissedMuteCount)
+            ?.putLong(KEY_IGNORED_COUNT, s.ignoredCount)
             ?.apply()
     }
 
     companion object {
         const val PREFS_NAME = "focus_gwen_iq_points"
+        const val CLEAN_RESET_VERSION = 2L
         const val GLOBAL_MAX_IQ = 160.0
         const val POINT_TO_IQ_FACTOR = 0.1
         const val MAX_TOTAL_POINTS_AT_FACTOR = GLOBAL_MAX_IQ / POINT_TO_IQ_FACTOR // 1600.0 points => 160.0 IQ
 
-        const val POINTS_NEW_WORD = 0.01
+        const val POINTS_NEW_WORD = 0.0
         const val POINTS_NEW_SENTENCE = 0.05
         const val POINTS_SELF_APPROVED = 0.15
         const val POINTS_SELF_REJECTED = -0.05
         const val POINTS_NOTIF_ON_TIME = 0.20
         const val POINTS_NOTIF_BUFFER = 0.10
+        const val POINTS_NOTIF_IGNORED = -0.02
         const val POINTS_NOTIF_DISMISS_MUTE = -0.02
 
+        private const val KEY_RESET_VERSION = "iq_reset_epoch_version"
         private const val KEY_TOTAL_POINTS_BITS = "total_points_bits"
         private const val KEY_WORDS_COUNT = "words_learned_count"
         private const val KEY_SENTENCES_COUNT = "sentences_learned_count"
@@ -430,6 +534,7 @@ class GwenPointIqEngine(
         private const val KEY_OK_NOTIFS = "successful_notifications_count"
         private const val KEY_BUFFER_OK = "buffer_success_count"
         private const val KEY_DISMISS_MUTE = "dismissed_mute_count"
+        private const val KEY_IGNORED_COUNT = "ignored_count"
 
         /**
          * বয়স অনুযায়ী সর্বোচ্চ IQ সীমা:
@@ -472,3 +577,4 @@ class GwenPointIqEngine(
         }
     }
 }
+

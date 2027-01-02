@@ -511,6 +511,7 @@ class OpsAndChatRepository(
     }
 
     suspend fun markNotificationRead(notifId: String) {
+        if (notifId.isBlank() || com.example.domain.behavior.BehaviorCoachStore.isLocalNotificationId(notifId)) return
         try {
             db.collection("notifications").document(notifId).update("isRead", true).awaitOfflineSafe(isOnline)
         } catch (e: Exception) {
@@ -519,21 +520,34 @@ class OpsAndChatRepository(
     }
 
     suspend fun markAllNotificationsRead(items: List<NotificationItem>) {
-        val unread = items.filter { !it.isRead }
+        val unread = items
+            .filter { !it.isRead && it.id.isNotBlank() && !com.example.domain.behavior.BehaviorCoachStore.isLocalNotificationId(it.id) }
+            .distinctBy { it.id }
         if (unread.isEmpty()) return
-        try {
-            val batch = db.batch()
-            unread.forEach { item ->
-                batch.update(db.collection("notifications").document(item.id), "isRead", true)
+        for (chunk in unread.chunked(400)) {
+            val batchOk = try {
+                val batch = db.batch()
+                chunk.forEach { item ->
+                    batch.update(db.collection("notifications").document(item.id), "isRead", true)
+                }
+                batch.commit().awaitOfflineSafe(isOnline)
+                true
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.UPDATE, "notifications")
+                false
             }
-            batch.commit().awaitOfflineSafe(isOnline)
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "notifications")
+            if (!batchOk) {
+                chunk.forEach { item ->
+                    runCatching {
+                        db.collection("notifications").document(item.id).update("isRead", true).awaitOfflineSafe(isOnline)
+                    }
+                }
+            }
         }
     }
 
     suspend fun deleteNotification(notifId: String) {
-        if (notifId.isBlank()) return
+        if (notifId.isBlank() || com.example.domain.behavior.BehaviorCoachStore.isLocalNotificationId(notifId)) return
         try {
             db.collection("notifications").document(notifId).delete().awaitOfflineSafe(isOnline)
         } catch (e: Exception) {
@@ -542,15 +556,29 @@ class OpsAndChatRepository(
     }
 
     suspend fun deleteAllNotifications(items: List<NotificationItem>) {
-        if (items.isEmpty()) return
-        try {
-            val batch = db.batch()
-            items.forEach { item ->
-                batch.delete(db.collection("notifications").document(item.id))
+        val remote = items
+            .filter { it.id.isNotBlank() && !com.example.domain.behavior.BehaviorCoachStore.isLocalNotificationId(it.id) }
+            .distinctBy { it.id }
+        if (remote.isEmpty()) return
+        for (chunk in remote.chunked(400)) {
+            val batchOk = try {
+                val batch = db.batch()
+                chunk.forEach { item ->
+                    batch.delete(db.collection("notifications").document(item.id))
+                }
+                batch.commit().awaitOfflineSafe(isOnline)
+                true
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.DELETE, "notifications")
+                false
             }
-            batch.commit().awaitOfflineSafe(isOnline)
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, "notifications")
+            if (!batchOk) {
+                chunk.forEach { item ->
+                    runCatching {
+                        db.collection("notifications").document(item.id).delete().awaitOfflineSafe(isOnline)
+                    }
+                }
+            }
         }
     }
 

@@ -928,6 +928,8 @@ data class GwenTemplate(
     val body: String = "",
     val targetRoute: String = "home",
     val easterStage: Long = 0L,
+    val mood: String = "NORMAL",
+    val reasonBn: String = "",
     val createdDateBdt: String = "",
     @get:PropertyName("isActive")
     @field:PropertyName("isActive")

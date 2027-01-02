@@ -762,30 +762,38 @@ class NotificationBootReceiver : BroadcastReceiver() {
             }.getOrDefault(true)
             if (!userUnlocked) return
 
-            val wakeLock = runCatching {
-                appCtx.getSystemService(PowerManager::class.java)
-                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FOCUS:BootAutoStart")
-                    ?.apply { acquire(5_000L) }
-            }.getOrNull()
-            try {
-                FocusNotificationHelper.ensureChannel(appCtx)
-                FocusNotificationHelper.scheduleBackgroundSync(appCtx)
-                FocusNotificationHelper.triggerImmediateBackgroundRun(appCtx)
-                runCatching {
-                    com.example.domain.behavior.BehaviorCoachStore(appCtx)
-                        .evaluateAndDispatchForStoredUser()
+            val pendingResult = goAsync()
+            val job = kotlinx.coroutines.SupervisorJob()
+            kotlinx.coroutines.CoroutineScope(job + kotlinx.coroutines.Dispatchers.IO).launch {
+                val wakeLock = runCatching {
+                    appCtx.getSystemService(PowerManager::class.java)
+                        ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FOCUS:BootAutoStart")
+                        ?.apply { acquire(8_000L) }
+                }.getOrNull()
+                try {
+                    kotlinx.coroutines.withTimeoutOrNull(7_500L) {
+                        FocusNotificationHelper.ensureChannel(appCtx)
+                        FocusNotificationHelper.scheduleBackgroundSync(appCtx)
+                        FocusNotificationHelper.triggerImmediateBackgroundRun(appCtx)
+                        runCatching {
+                            com.example.domain.behavior.BehaviorCoachStore(appCtx)
+                                .evaluateAndDispatchForStoredUser()
+                        }
+                        runCatching {
+                            com.example.widget.FocusStatusWidgetProvider.refreshAllWidgets(appCtx)
+                        }
+                        runCatching {
+                            GwenMasterEngine.initializeAutonomousAdminLink(appCtx)
+                        }
+                        runCatching {
+                            com.example.domain.gwen.GwenMidnightTrainingWorker.scheduleMidnightTraining(appCtx)
+                        }
+                    }
+                } finally {
+                    runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+                    pendingResult.finish()
+                    job.cancel()
                 }
-                runCatching {
-                    com.example.widget.FocusStatusWidgetProvider.refreshAllWidgets(appCtx)
-                }
-                runCatching {
-                    GwenMasterEngine.initializeAutonomousAdminLink(appCtx)
-                }
-                runCatching {
-                    com.example.domain.gwen.GwenMidnightTrainingWorker.scheduleMidnightTraining(appCtx)
-                }
-            } finally {
-                runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
             }
         }
     }

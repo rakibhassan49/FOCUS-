@@ -290,6 +290,12 @@ class ProspectRepository(
                     }
                     if (existing != null && existing.exists()) {
                         val existingOwnerName = existing.getString("ownerName").orEmpty().ifBlank { "অন্য ব্যবহারকারী" }
+                        val existingDateRaw = existing.getString("createdDateBdt").orEmpty()
+                        val existingDateBn = if (existingDateRaw.length == 10) {
+                            BangladeshTime.formatDisplayDate(existingDateRaw)
+                        } else {
+                            ""
+                        }
                         val existingPid = existing.getString("prospectId").orEmpty()
                         val existingOwnerUid = existing.getString("ownerUid").orEmpty()
                         // কেবল যদি সেই প্রস্পেক্টটি আসলেই এখনো বিদ্যমান থাকে তবেই ডুপ্লিকেট ব্লক করব
@@ -300,8 +306,13 @@ class ProspectRepository(
                             pSnap == null || pSnap.exists()
                         } else true
                         if (stillExists) {
+                            val details = if (existingDateBn.isNotBlank()) {
+                                "$existingOwnerName • যুক্তের তারিখ: $existingDateBn"
+                            } else {
+                                existingOwnerName
+                            }
                             return Result.failure(
-                                IllegalArgumentException("এই মোবাইল নাম্বার দিয়ে আগে থেকেই প্রস্পেক্ট যুক্ত আছে ($existingOwnerName)")
+                                IllegalArgumentException("এই মোবাইল নাম্বার দিয়ে আগে থেকেই প্রস্পেক্ট যুক্ত আছে ($details)")
                             )
                         }
                     }
@@ -458,7 +469,25 @@ class ProspectRepository(
         historyDescription: String? = null,
         historyCreatedAtMs: Long? = null,
         historyCreatedAtBdtOverride: String? = null
-    ): Result<Unit> {
+    ): Result<Unit> = updateProspectFieldsWithOutcome(
+        prospect = prospect,
+        actor = actor,
+        updates = updates,
+        historyEventType = historyEventType,
+        historyDescription = historyDescription,
+        historyCreatedAtMs = historyCreatedAtMs,
+        historyCreatedAtBdtOverride = historyCreatedAtBdtOverride
+    ).map { }
+
+    suspend fun updateProspectFieldsWithOutcome(
+        prospect: Prospect,
+        actor: UserProfile,
+        updates: Map<String, Any>,
+        historyEventType: String? = null,
+        historyDescription: String? = null,
+        historyCreatedAtMs: Long? = null,
+        historyCreatedAtBdtOverride: String? = null
+    ): Result<Boolean> {
         return try {
             val docRef = db.collection("prospects").document(prospect.id)
             val safeActorName = actor.name.trim().ifBlank { "ব্যবহারকারী" }.take(120)
@@ -537,6 +566,56 @@ class ProspectRepository(
                 fullUpdates["nominees"] = list.take(10)
             }
 
+            // 0) Strict one-phone-one-prospect check before updating normalizedPhones
+            if (isOnline()) {
+                val cleanUpdatedNorms = (fullUpdates["normalizedPhones"] as? List<*>)
+                    ?.mapNotNull { it as? String }
+                    ?.map { BdPhoneUtils.normalize(it) }
+                    ?.filter { BdPhoneUtils.isValidBdMobile(it) }
+                    ?.distinct()
+                if (cleanUpdatedNorms != null) {
+                    val oldNorms = prospect.normalizedPhones
+                        .map { BdPhoneUtils.normalize(it) }
+                        .filter { BdPhoneUtils.isValidBdMobile(it) }
+                        .toSet()
+                    val addedNorms = cleanUpdatedNorms - oldNorms
+                    for (norm in addedNorms) {
+                        val existing = withTimeoutOrNull(2500L) {
+                            runCatching { db.collection("phone_registry").document(norm).get().await() }.getOrNull()
+                        }
+                        if (existing != null && existing.exists()) {
+                            val existingPid = existing.getString("prospectId").orEmpty()
+                            if (existingPid != prospect.id) {
+                                val existingOwnerUid = existing.getString("ownerUid").orEmpty()
+                                val stillExists = if (existingPid.isNotBlank() && existingOwnerUid == actor.uid) {
+                                    val pSnap = withTimeoutOrNull(2000L) {
+                                        runCatching { db.collection("prospects").document(existingPid).get().await() }.getOrNull()
+                                    }
+                                    pSnap == null || pSnap.exists()
+                                } else true
+                                if (stillExists) {
+                                    val existingOwnerName = existing.getString("ownerName").orEmpty().ifBlank { "অন্য ব্যবহারকারী" }
+                                    val existingDateRaw = existing.getString("createdDateBdt").orEmpty()
+                                    val existingDateBn = if (existingDateRaw.length == 10) {
+                                        BangladeshTime.formatDisplayDate(existingDateRaw)
+                                    } else {
+                                        ""
+                                    }
+                                    val details = if (existingDateBn.isNotBlank()) {
+                                        "$existingOwnerName • যুক্তের তারিখ: $existingDateBn"
+                                    } else {
+                                        existingOwnerName
+                                    }
+                                    return Result.failure(
+                                        IllegalArgumentException("এই মোবাইল নাম্বার দিয়ে আগে থেকেই প্রস্পেক্ট যুক্ত আছে ($details)")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 1) Atomic batch for prospect + history ONLY so a missing/stale phone_registry
             // document can NEVER abort the prospect update or its history event with NOT_FOUND.
             val batch = db.batch()
@@ -574,7 +653,7 @@ class ProspectRepository(
                 )
             }
 
-            batch.commit().awaitOfflineSafe(isOnline)
+            val serverConfirmed = batch.commit().awaitServerConfirmed(isOnline)
 
             // 2) Best-effort phone_registry sync outside the core batch
             val newStatus = updates["status"] as? String
@@ -590,7 +669,7 @@ class ProspectRepository(
                 updatedNorms = updatedNorms
             )
 
-            Result.success(Unit)
+            Result.success(serverConfirmed)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -699,7 +778,27 @@ class ProspectRepository(
         historyCreatedAtMs: Long? = null,
         historyCreatedAtBdtOverride: String? = null,
         historyDocId: String? = null
-    ): Result<Unit> {
+    ): Result<Unit> = addHistoryNoteWithOutcome(
+        prospect = prospect,
+        actor = actor,
+        eventType = eventType,
+        description = description,
+        alsoUpdateLastComment = alsoUpdateLastComment,
+        historyCreatedAtMs = historyCreatedAtMs,
+        historyCreatedAtBdtOverride = historyCreatedAtBdtOverride,
+        historyDocId = historyDocId
+    ).map { }
+
+    suspend fun addHistoryNoteWithOutcome(
+        prospect: Prospect,
+        actor: UserProfile,
+        eventType: String,
+        description: String,
+        alsoUpdateLastComment: String? = null,
+        historyCreatedAtMs: Long? = null,
+        historyCreatedAtBdtOverride: String? = null,
+        historyDocId: String? = null
+    ): Result<Boolean> {
         return try {
             val nowBdt = (historyCreatedAtBdtOverride?.takeIf { it.isNotBlank() }
                 ?: BangladeshTime.formatNowDateTimeBn()).take(40)
@@ -752,8 +851,8 @@ class ProspectRepository(
                     )
                 )
             }
-            batch.commit().awaitOfflineSafe(isOnline)
-            Result.success(Unit)
+            val serverConfirmed = batch.commit().awaitServerConfirmed(isOnline)
+            Result.success(serverConfirmed)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -771,7 +870,19 @@ class ProspectRepository(
         prospect: Prospect,
         cycleEndDay: Int,
         appSettings: com.example.data.model.AppSettings? = null
-    ): Result<String> {
+    ): Result<String> = upsertRestoredProspectWithOutcome(
+        owner = owner,
+        prospect = prospect,
+        cycleEndDay = cycleEndDay,
+        appSettings = appSettings
+    ).map { it.id }
+
+    suspend fun upsertRestoredProspectWithOutcome(
+        owner: UserProfile,
+        prospect: Prospect,
+        cycleEndDay: Int,
+        appSettings: com.example.data.model.AppSettings? = null
+    ): Result<ProspectCreateOutcome> {
         return try {
             val todayIso = BangladeshTime.todayIso()
             val cleanId = prospect.id.takeIf {
@@ -854,7 +965,7 @@ class ProspectRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            docRef.set(payload).awaitOfflineSafe(isOnline)
+            val serverConfirmed = docRef.set(payload).awaitServerConfirmed(isOnline)
             for (norm in normPhones) {
                 if (norm.length == 11 && norm.startsWith("01")) {
                     val regRef = db.collection("phone_registry").document(norm)
@@ -881,7 +992,7 @@ class ProspectRepository(
                     }
                 }
             }
-            Result.success(docRef.id)
+            Result.success(ProspectCreateOutcome(id = docRef.id, serverConfirmed = serverConfirmed))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -894,7 +1005,17 @@ class ProspectRepository(
         prospect: Prospect,
         actor: UserProfile,
         isAdmin: Boolean = false
-    ): Result<Unit> {
+    ): Result<Unit> = deleteProspectWithOutcome(
+        prospect = prospect,
+        actor = actor,
+        isAdmin = isAdmin
+    ).map { }
+
+    suspend fun deleteProspectWithOutcome(
+        prospect: Prospect,
+        actor: UserProfile,
+        isAdmin: Boolean = false
+    ): Result<Boolean> {
         return try {
             val docRef = db.collection("prospects").document(prospect.id)
             val batch = db.batch()
@@ -906,8 +1027,8 @@ class ProspectRepository(
                     }
                 }
             }
-            batch.commit().awaitOfflineSafe(isOnline)
-            Result.success(Unit)
+            val serverConfirmed = batch.commit().awaitServerConfirmed(isOnline)
+            Result.success(serverConfirmed)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

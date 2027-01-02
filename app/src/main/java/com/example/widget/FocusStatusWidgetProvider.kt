@@ -58,26 +58,49 @@ class FocusStatusWidgetProvider : AppWidgetProvider() {
         appWidgetIds: IntArray
     ) {
         val appCtx = context.applicationContext
-        val snapshot = FocusWidgetStateStore.load(appCtx)
-        appWidgetIds.forEach { widgetId ->
-            updateSingleWidget(
-                context = appCtx,
-                appWidgetManager = appWidgetManager,
-                appWidgetId = widgetId,
-                snapshot = snapshot,
-                style = WidgetStyle.CLASSIC,
-                providerClass = FocusStatusWidgetProvider::class.java
-            )
+        val idsCopy = appWidgetIds.copyOf()
+        val pendingResult = goAsync()
+        val job = kotlinx.coroutines.SupervisorJob()
+        CoroutineScope(job + Dispatchers.IO).launch {
+            try {
+                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                    val snapshot = FocusWidgetStateStore.load(appCtx)
+                    idsCopy.forEach { widgetId ->
+                        updateSingleWidget(
+                            context = appCtx,
+                            appWidgetManager = appWidgetManager,
+                            appWidgetId = widgetId,
+                            snapshot = snapshot,
+                            style = WidgetStyle.CLASSIC,
+                            providerClass = FocusStatusWidgetProvider::class.java
+                        )
+                    }
+                    scheduleBoundaryAlarms(appCtx, snapshot)
+                }
+            } finally {
+                pendingResult.finish()
+                job.cancel()
+            }
         }
-        scheduleBoundaryAlarms(appCtx, snapshot)
     }
 
     override fun onEnabled(context: Context) {
         super.onEnabled(context)
         val appCtx = context.applicationContext
-        val snapshot = FocusWidgetStateStore.load(appCtx)
-        refreshAllWidgets(appCtx, snapshot)
-        scheduleBoundaryAlarms(appCtx, snapshot)
+        val pendingResult = goAsync()
+        val job = kotlinx.coroutines.SupervisorJob()
+        CoroutineScope(job + Dispatchers.IO).launch {
+            try {
+                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                    val snapshot = FocusWidgetStateStore.load(appCtx)
+                    refreshAllWidgets(appCtx, snapshot)
+                    scheduleBoundaryAlarms(appCtx, snapshot)
+                }
+            } finally {
+                pendingResult.finish()
+                job.cancel()
+            }
+        }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -85,9 +108,20 @@ class FocusStatusWidgetProvider : AppWidgetProvider() {
         val appCtx = context.applicationContext
         when (intent.action) {
             ACTION_REFRESH_WIDGET -> {
-                val snapshot = FocusWidgetStateStore.load(appCtx)
-                refreshAllWidgets(appCtx, snapshot)
-                scheduleBoundaryAlarms(appCtx, snapshot)
+                val pendingResult = goAsync()
+                val job = kotlinx.coroutines.SupervisorJob()
+                CoroutineScope(job + Dispatchers.IO).launch {
+                    try {
+                        kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                            val snapshot = FocusWidgetStateStore.load(appCtx)
+                            refreshAllWidgets(appCtx, snapshot)
+                            scheduleBoundaryAlarms(appCtx, snapshot)
+                        }
+                    } finally {
+                        pendingResult.finish()
+                        job.cancel()
+                    }
+                }
             }
             ACTION_TOGGLE_CHECKIN -> {
                 val snapshot = FocusWidgetStateStore.load(appCtx)
@@ -97,11 +131,15 @@ class FocusStatusWidgetProvider : AppWidgetProvider() {
                     return
                 }
                 val pendingResult = goAsync()
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                val job = kotlinx.coroutines.SupervisorJob()
+                CoroutineScope(job + Dispatchers.IO).launch {
                     try {
-                        toggleCheckInFromWidget(appCtx, snapshot)
+                        kotlinx.coroutines.withTimeoutOrNull(7_000L) {
+                            toggleCheckInFromWidget(appCtx, snapshot)
+                        }
                     } finally {
                         pendingResult.finish()
+                        job.cancel()
                     }
                 }
             }

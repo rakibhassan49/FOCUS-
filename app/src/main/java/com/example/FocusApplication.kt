@@ -23,8 +23,8 @@ class FocusApplication : Application() {
         }
         val appCtx = applicationContext
         appScope.launch {
-            // প্রথম ফ্রেম ও লোকাল হোমস্ক্রিন তাৎক্ষণিক দেখানোর জন্য ভারী স্টোরগুলো অল্প পরে ব্যাকগ্রাউন্ড IO-তে ওয়ার্ম করা হচ্ছে
-            kotlinx.coroutines.delay(2500L)
+            // প্রথম ফ্রেম ও লোকাল হোমস্ক্রিন তাৎক্ষণিক দেখানোর জন্য ভারী স্টোরগুলো দ্রুত ব্যাকগ্রাউন্ড IO-তে ওয়ার্ম করা হচ্ছে
+            kotlinx.coroutines.delay(150L)
             com.example.domain.perf.StartupTimingTracker.measure("app_io_warmup") {
                 runCatching { com.example.data.local.FocusDatabase.getInstance(appCtx) }
             }

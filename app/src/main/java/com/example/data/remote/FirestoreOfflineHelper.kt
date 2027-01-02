@@ -7,10 +7,17 @@ import com.google.firebase.firestore.PersistentCacheSettings
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 
+import java.util.Collections
+import java.util.WeakHashMap
+
 object FirestoreOfflineHelper {
     private const val DISK_CACHE_BYTES = 100L * 1024L * 1024L // 100 MB offline cache
+    private val configuredInstances = Collections.synchronizedSet(
+        Collections.newSetFromMap(WeakHashMap<FirebaseFirestore, Boolean>())
+    )
 
     fun configurePersistentCache(db: FirebaseFirestore) {
+        if (!configuredInstances.add(db)) return
         runCatching {
             val settings = FirebaseFirestoreSettings.Builder()
                 .setLocalCacheSettings(
@@ -29,7 +36,7 @@ object FirestoreOfflineHelper {
      */
     suspend fun <T> Task<T>.awaitOfflineSafe(isOnline: () -> Boolean) {
         if (isOnline()) {
-            withTimeoutOrNull(4500L) {
+            withTimeoutOrNull(6000L) {
                 this@awaitOfflineSafe.await()
             }
         } else {
@@ -47,7 +54,7 @@ object FirestoreOfflineHelper {
      */
     suspend fun <T> Task<T>.awaitServerConfirmed(
         isOnline: () -> Boolean,
-        timeoutMs: Long = 6500L
+        timeoutMs: Long = 8000L
     ): Boolean {
         if (!isOnline()) {
             withTimeoutOrNull(150L) {

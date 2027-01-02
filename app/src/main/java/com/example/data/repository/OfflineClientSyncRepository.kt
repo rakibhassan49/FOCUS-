@@ -161,15 +161,30 @@ class OfflineClientSyncRepository(
             clientDao.upsertAll(clientEntities)
         }
 
-        // Remove SYNCED local rows deleted on server ONLY when caller confirms authoritative server snapshot
+        // Remove SYNCED local rows deleted on server ONLY when caller confirms authoritative server snapshot.
+        // Safety guards:
+        // 1) Never mass-wipe all local SYNCED prospects if the server suddenly returns an empty list.
+        // 2) Never prune a row that was saved/updated locally within the last 10 minutes.
         if (allowPruneDeleted) {
             val remoteIds = remoteProspects.mapNotNullTo(HashSet()) { it.id.takeIf { id -> id.isNotBlank() } }
             val syncedIds = clientDao.getSyncedIdsOnce(ownerUid)
-            for (localId in syncedIds) {
-                if (localId !in remoteIds) {
-                    clientDao.deleteById(localId)
-                    followUpTaskDao.deleteByProspectId(localId)
+            val safeToPrune = !(syncedIds.isNotEmpty() && remoteIds.isEmpty())
+            val pruneGraceMs = 10L * 60L * 1000L
+            if (safeToPrune) {
+                for (localId in syncedIds) {
+                    if (localId !in remoteIds) {
+                        val localEntity = existingById[localId]
+                        val recentlyTouched = localEntity != null &&
+                            localEntity.updatedAtEpochMs > 0L &&
+                            (nowMs - localEntity.updatedAtEpochMs) < pruneGraceMs
+                        if (!recentlyTouched) {
+                            clientDao.deleteById(localId)
+                            followUpTaskDao.deleteByProspectId(localId)
+                        }
+                    }
                 }
+            } else {
+                Log.w("OfflineSync", "Skipped mass-prune of ${syncedIds.size} SYNCED rows because remote snapshot was empty")
             }
         }
 
@@ -306,6 +321,29 @@ class OfflineClientSyncRepository(
         )
     }
 
+    suspend fun saveLocalPendingUpdateWithId(prospect: Prospect) {
+        if (prospect.id.isBlank()) return
+        val nowMs = BangladeshTime.nowEpochMs()
+        clientDao.upsert(ClientOfflineEntity.fromProspect(prospect, SyncStatus.PENDING_UPDATE, nowMs))
+        val todayDate = BangladeshTime.todayDate()
+        val eval = FollowUpLogic.evaluate(prospect, todayDate)
+        followUpTaskDao.upsert(
+            FollowUpTaskEntity(
+                taskId = prospect.id,
+                prospectId = prospect.id,
+                ownerUid = prospect.ownerUid,
+                clientName = prospect.namePrimary,
+                dueDateBdt = prospect.followUpDateBdt.ifBlank { prospect.createdDateBdt },
+                reminderIntervalDays = prospect.reminderIntervalDays,
+                isCompleted = eval.isCompletedToday,
+                completedDateBdt = if (eval.isCompletedToday) BangladeshTime.todayIso() else "",
+                notes = prospect.lastComment,
+                syncStatus = SyncStatus.PENDING_UPDATE,
+                updatedAtEpochMs = nowMs
+            )
+        )
+    }
+
     suspend fun markClientSynced(prospectId: String) {
         val nowMs = BangladeshTime.nowEpochMs()
         clientDao.markSynced(prospectId, nowMs)
@@ -399,12 +437,12 @@ class OfflineClientSyncRepository(
                 val p = item.toProspect()
                 when (item.syncStatus) {
                     SyncStatus.PENDING_DELETE -> {
-                        val res = prospectRepo.deleteProspect(
+                        val res = prospectRepo.deleteProspectWithOutcome(
                             prospect = p,
                             actor = effectiveActor,
                             isAdmin = isAdmin
                         )
-                        if (res.isSuccess) {
+                        if (res.getOrNull() == true) {
                             deleteLocalClient(item.id)
                             syncedCount++
                         }
@@ -447,7 +485,13 @@ class OfflineClientSyncRepository(
                             } else {
                                 // Owned by another user — surface honest conflict notice instead of silent infinite retry
                                 val ownerName = existingMatch.ownerName.ifBlank { "অন্য ব্যবহারকারী" }
-                                issueMessage = "ডুপ্লিকেট নাম্বার (${p.namePrimary}): আগে থেকেই '$ownerName'-এর নামে যুক্ত আছে"
+                                val dateBn = if (existingMatch.createdDateBdt.length == 10) {
+                                    BangladeshTime.formatDisplayDate(existingMatch.createdDateBdt)
+                                } else {
+                                    ""
+                                }
+                                val dateSuffix = if (dateBn.isNotBlank()) " • যুক্তের তারিখ: $dateBn" else ""
+                                issueMessage = "ডুপ্লিকেট নাম্বার (${p.namePrimary}): আগে থেকেই '$ownerName'$dateSuffix যুক্ত করেছেন"
                                 Log.w("OfflineSync", "Phone conflict for offline prospect ${item.id} (owned by $ownerName)")
                                 continue
                             }
@@ -500,7 +544,7 @@ class OfflineClientSyncRepository(
                             val safeAncestors = effectiveActor.ancestorUids.filter { it.isNotBlank() }.distinct().take(10)
                             val extendedOk = if (hasExtendedUpdates) {
                                 val extendedUpdates = buildFullUpdateMap(p)
-                                val extRes = prospectRepo.updateProspectFields(
+                                val extRes = prospectRepo.updateProspectFieldsWithOutcome(
                                     prospect = p.copy(id = newId, ancestorUids = safeAncestors),
                                     actor = effectiveActor,
                                     updates = extendedUpdates
@@ -508,7 +552,7 @@ class OfflineClientSyncRepository(
                                 if (extRes.isFailure) {
                                     Log.w("OfflineSync", "Extended update failed for $newId; retaining as PENDING_UPDATE", extRes.exceptionOrNull())
                                 }
-                                extRes.isSuccess
+                                extRes.getOrNull() == true
                             } else {
                                 true
                             }
@@ -530,17 +574,25 @@ class OfflineClientSyncRepository(
 
                             clientDao.deleteById(item.id)
                             followUpTaskDao.deleteByProspectId(item.id)
-                            if (!extendedOk) {
-                                // Preserve post-creation offline edits under the real Firestore ID so nothing is lost
+                            if (!outcome.serverConfirmed || !extendedOk) {
+                                // Preserve the prospect under its real Firestore ID as PENDING_UPDATE so it can NEVER be lost or prematurely pruned!
+                                saveLocalPendingUpdateWithId(
+                                    p.copy(id = newId, ancestorUids = safeAncestors)
+                                )
+                                issueMessage = if (!outcome.serverConfirmed) {
+                                    "প্রস্পেক্ট (${p.namePrimary}) ফোনে নিরাপদ আছে — সার্ভার নিশ্চিতকরণ বাকি"
+                                } else {
+                                    "প্রস্পেক্ট (${p.namePrimary}) যুক্ত হয়েছে, তবে পরবর্তী এডিট পুনরায় সিঙ্ক হবে"
+                                }
+                            } else {
+                                // Server confirmed both create and any extended updates
                                 clientDao.upsert(
                                     ClientOfflineEntity.fromProspect(
                                         p.copy(id = newId, ancestorUids = safeAncestors),
-                                        SyncStatus.PENDING_UPDATE,
+                                        SyncStatus.SYNCED,
                                         nowMs
                                     )
                                 )
-                                issueMessage = "প্রস্পেক্ট (${p.namePrimary}) যুক্ত হয়েছে, তবে পরবর্তী এডিট পুনরায় সিঙ্ক হবে"
-                            } else if (outcome.serverConfirmed) {
                                 syncedCount++
                             }
                         } else if (res.isFailure) {
@@ -551,28 +603,30 @@ class OfflineClientSyncRepository(
                     }
 
                     else -> { // PENDING_UPDATE
-                        val resolved = if (p.id.startsWith("r_") || p.id.startsWith("restored_")) {
-                            prospectRepo.upsertRestoredProspect(effectiveActor, p, cycleEndDay, appSettings).isSuccess
+                        val serverConfirmed = if (p.id.startsWith("r_") || p.id.startsWith("restored_")) {
+                            prospectRepo.upsertRestoredProspectWithOutcome(effectiveActor, p, cycleEndDay, appSettings)
+                                .getOrNull()?.serverConfirmed == true
                         } else {
                             val updates = buildFullUpdateMap(p)
-                            val res = prospectRepo.updateProspectFields(
+                            val res = prospectRepo.updateProspectFieldsWithOutcome(
                                 prospect = p,
                                 actor = effectiveActor,
                                 updates = updates
                             )
                             if (res.isSuccess) {
-                                true
+                                res.getOrNull() == true
                             } else {
                                 // Only recreate if the prospect document is genuinely missing in Firestore
                                 val existsRemote = prospectRepo.verifyProspectExists(p.id)
                                 if (existsRemote == false) {
-                                    prospectRepo.upsertRestoredProspect(effectiveActor, p, cycleEndDay, appSettings).isSuccess
+                                    prospectRepo.upsertRestoredProspectWithOutcome(effectiveActor, p, cycleEndDay, appSettings)
+                                        .getOrNull()?.serverConfirmed == true
                                 } else {
                                     false
                                 }
                             }
                         }
-                        if (resolved) {
+                        if (serverConfirmed) {
                             clientDao.markSynced(item.id, nowMs)
                             followUpTaskDao.markSynced(item.id, nowMs)
                             syncedCount++
@@ -594,7 +648,7 @@ class OfflineClientSyncRepository(
                 val safeAncestors = effectiveActor.ancestorUids.filter { it.isNotBlank() }.distinct().take(10)
                 val targetProspect = clientDao.getByIdOnce(h.prospectId)?.toProspect()
                     ?: Prospect(id = h.prospectId, ownerUid = h.ownerUid, ancestorUids = safeAncestors)
-                val res = prospectRepo.addHistoryNote(
+                val res = prospectRepo.addHistoryNoteWithOutcome(
                     prospect = targetProspect,
                     actor = effectiveActor,
                     eventType = h.eventType,
@@ -604,7 +658,7 @@ class OfflineClientSyncRepository(
                     historyCreatedAtBdtOverride = h.createdAtBdt,
                     historyDocId = h.id.takeIf { it.isNotBlank() }
                 )
-                if (res.isSuccess) {
+                if (res.getOrNull() == true) {
                     historyDao?.markSynced(h.id)
                     syncedCount++
                 }

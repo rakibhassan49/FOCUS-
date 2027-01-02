@@ -327,10 +327,11 @@ class GwenAutonomousReceiver : BroadcastReceiver() {
 
         val currentUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return
         val pendingResult = goAsync()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val job = kotlinx.coroutines.SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
         scope.launch {
             try {
-                withTimeoutOrNull(12_000L) {
+                withTimeoutOrNull(7_000L) {
                     val dbId = appCtx.getString(R.string.firestore_database_id)
                     val db = FirebaseFirestore.getInstance(dbId)
                     val todayIso = BangladeshTime.todayIso()
@@ -407,6 +408,7 @@ class GwenAutonomousReceiver : BroadcastReceiver() {
                 Log.w("GwenAutonomousReceiver", "Autonomous check skipped", err)
             } finally {
                 pendingResult.finish()
+                job.cancel()
             }
         }
     }

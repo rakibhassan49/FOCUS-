@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.net.Uri
@@ -96,6 +97,10 @@ import com.example.domain.backup.BackupSummary
 import com.example.domain.contacts.PhoneContactsSyncManager
 import com.example.domain.navigation.BottomNavConfig
 import com.example.domain.navigation.BottomNavOption
+import com.example.domain.notifications.FocusNotificationHelper
+import com.example.domain.permissions.FocusPermissionType
+import com.example.domain.permissions.SmartPermissionPolicy
+import com.example.domain.permissions.SmartPermissionStore
 import com.example.domain.time.BangladeshTime
 import com.example.ui.theme.FocusDangerRed
 import com.example.ui.theme.FocusIncomeGreen
@@ -139,19 +144,19 @@ private enum class ProfileSettingsSection(
         accent = FocusOrange,
         tag = "settings_tile_widget"
     ),
-    CONTACTS_SYNC(
-        titleBn = "কন্টাক্ট সিঙ্ক",
-        gridLabelBn = "কন্টাক্ট সিঙ্ক",
-        icon = Icons.Filled.Contacts,
+    PERMISSIONS(
+        titleBn = "পারমিশন",
+        gridLabelBn = "পারমিশন",
+        icon = Icons.Filled.Lock,
         accent = FocusIncomeGreen,
-        tag = "settings_tile_contacts"
+        tag = "settings_tile_permissions"
     ),
-    AUTO_START(
-        titleBn = "স্বয়ংক্রিয় অটো-স্টার্ট",
-        gridLabelBn = "অটো-স্টার্ট",
-        icon = Icons.Filled.NotificationsActive,
+    MANUAL_SYNC(
+        titleBn = "ম্যানুয়াল সিঙ্ক",
+        gridLabelBn = "সিঙ্ক করুন",
+        icon = Icons.Filled.Sync,
         accent = FocusIndigo,
-        tag = "settings_tile_autostart"
+        tag = "settings_tile_manual_sync"
     ),
     GWEN(
         titleBn = "গোয়েন",
@@ -185,7 +190,15 @@ fun ProfileSettingsScreen(
     homeGwenCardEnabled: Boolean = false,
     onToggleHomeGwenCard: (Boolean) -> Unit = {},
     gwenHologramScale: Float = 1.0f,
-    onChangeGwenScale: (Float) -> Unit = {}
+    onChangeGwenScale: (Float) -> Unit = {},
+    pendingSyncCount: Int = 0,
+    manualSyncRemainingToday: Int = 3,
+    manualSyncMaxPerDay: Int = 3,
+    lastSyncTimeLabelBdt: String = "",
+    nextSyncSlotLabelBdt: String = "",
+    isManualSyncing: Boolean = false,
+    isOnline: Boolean = true,
+    onTriggerManualSync: () -> Unit = {}
 ) {
     var activeSection by remember { mutableStateOf<ProfileSettingsSection?>(null) }
 
@@ -235,6 +248,17 @@ fun ProfileSettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        permRevision += 1
+        if (granted) {
+            onShowMessage("নোটিফিকেশন পারমিশন চালু হয়েছে ✓")
+        } else {
+            onShowMessage("সময়মতো রিমাইন্ডার পেতে নোটিফিকেশন পারমিশন প্রয়োজন")
+        }
+    }
+
     val contactsPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
@@ -248,12 +272,12 @@ fun ProfileSettingsScreen(
                     if (synced > 0) {
                         "${BangladeshTime.toBengaliDigits(synced.toString())}টি প্রস্পেক্ট ফোনের কন্টাক্ট লিস্টে সেভ হয়েছে"
                     } else {
-                        "সকল প্রস্পেক্ট ফোনের কন্টাক্ট লিস্টে সিঙ্ক রয়েছে"
+                        "কন্টাক্ট পারমিশন চালু হয়েছে এবং সব প্রস্পেক্ট সিঙ্ক রয়েছে ✓"
                     }
                 )
             }
         } else {
-            onShowMessage("প্রস্পেক্ট কন্টাক্টে সেভ করতে কন্টাক্ট অনুমতি দেওয়া প্রয়োজন")
+            onShowMessage("প্রস্পেক্ট কন্টাক্টে সেভ করতে কন্টাক্ট পারমিশন প্রয়োজন")
         }
     }
 
@@ -317,11 +341,60 @@ fun ProfileSettingsScreen(
         }
     }
 
-    val hasContactsPerm = remember(permRevision) {
-        PhoneContactsSyncManager.hasContactsPermission(context)
+    val missingPermissions = remember(permRevision) {
+        SmartPermissionPolicy.evaluateMissing(
+            notificationsGranted = FocusNotificationHelper.hasNotificationPermission(context),
+            batteryOptimizationIgnored = SmartPermissionStore.isIgnoringBatteryOptimizations(context),
+            contactsGranted = PhoneContactsSyncManager.hasContactsPermission(context),
+            includeContacts = true,
+            needsNotificationPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        )
     }
     val installedWidgetCount = remember(permRevision) {
         FocusStatusWidgetProvider.getTotalInstalledWidgetCount(context)
+    }
+
+    fun requestNextMissingPermission() {
+        val nextMissing = SmartPermissionPolicy.evaluateMissing(
+            notificationsGranted = FocusNotificationHelper.hasNotificationPermission(context),
+            batteryOptimizationIgnored = SmartPermissionStore.isIgnoringBatteryOptimizations(context),
+            contactsGranted = PhoneContactsSyncManager.hasContactsPermission(context),
+            includeContacts = true,
+            needsNotificationPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        ).firstOrNull()
+        when (nextMissing) {
+            FocusPermissionType.NOTIFICATIONS -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            FocusPermissionType.CONTACTS -> {
+                contactsPermLauncher.launch(PhoneContactsSyncManager.requiredPermissions())
+            }
+            FocusPermissionType.BATTERY_OPTIMIZATION -> {
+                onShowMessage("ব্যাকগ্রাউন্ড ও অটো-স্টার্ট সচল রাখতে ব্যাটারি অপ্টিমাইজেশন বন্ধ করুন")
+                SmartPermissionStore.openBatteryOptimizationSettings(context)
+            }
+            null -> {
+                if (PhoneContactsSyncManager.hasContactsPermission(context) && onSyncAllContactsNow != null && !contactsSyncBusy) {
+                    scope.launch {
+                        contactsSyncBusy = true
+                        val synced = onSyncAllContactsNow()
+                        contactsSyncBusy = false
+                        permRevision += 1
+                        onShowMessage(
+                            if (synced > 0) {
+                                "সকল পারমিশন চালু আছে ✓ (${BangladeshTime.toBengaliDigits(synced.toString())}টি কন্টাক্ট আপডেট হয়েছে)"
+                            } else {
+                                "সকল প্রয়োজনীয় পারমিশন ইতিমধ্যে চালু আছে ✓"
+                            }
+                        )
+                    }
+                } else {
+                    onShowMessage("সকল প্রয়োজনীয় পারমিশন ইতিমধ্যে চালু আছে ✓")
+                }
+            }
+        }
     }
 
     Scaffold(
@@ -376,9 +449,15 @@ fun ProfileSettingsScreen(
                                             if (lastBackupAtBdt.isNotBlank()) "সংরক্ষিত" else "সেভ"
                                         ProfileSettingsSection.HOME_WIDGET ->
                                             if (installedWidgetCount > 0) "সক্রিয়" else "যুক্ত করুন"
-                                        ProfileSettingsSection.CONTACTS_SYNC ->
-                                            if (hasContactsPerm) "অনুমতি ✓" else "অনুমতি"
-                                        ProfileSettingsSection.AUTO_START -> "সক্রিয় ✓"
+                                        ProfileSettingsSection.PERMISSIONS -> {
+                                            if (missingPermissions.isEmpty()) {
+                                                "সব চালু ✓"
+                                            } else {
+                                                "${BangladeshTime.toBengaliDigits(missingPermissions.size.toString())}টি বাকি"
+                                            }
+                                        }
+                                        ProfileSettingsSection.MANUAL_SYNC ->
+                                            "${BangladeshTime.toBengaliDigits(manualSyncRemainingToday.toString())}/${BangladeshTime.toBengaliDigits(manualSyncMaxPerDay.toString())}"
                                         ProfileSettingsSection.GWEN -> when {
                                             hologramGwenEnabled -> "হলোগ্রাম"
                                             homeGwenCardEnabled -> "কার্ড"
@@ -388,7 +467,13 @@ fun ProfileSettingsScreen(
                                     ProfileSettingsGridTile(
                                         section = section,
                                         statusText = badgeText,
-                                        onClick = { activeSection = section },
+                                        onClick = {
+                                            if (section == ProfileSettingsSection.PERMISSIONS) {
+                                                requestNextMissingPermission()
+                                            } else {
+                                                activeSection = section
+                                            }
+                                        },
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -1059,13 +1144,19 @@ fun ProfileSettingsScreen(
                         }
                     }
 
-                    ProfileSettingsSection.CONTACTS_SYNC -> {
+                    ProfileSettingsSection.PERMISSIONS -> Unit
+
+                    ProfileSettingsSection.MANUAL_SYNC -> {
+                        val quotaText = "${BangladeshTime.toBengaliDigits(manualSyncRemainingToday.toString())}/${BangladeshTime.toBengaliDigits(manualSyncMaxPerDay.toString())}"
+                        val pendingText = BangladeshTime.toBengaliDigits(pendingSyncCount.toString())
                         Card(
                             shape = RoundedCornerShape(18.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            border = BorderStroke(1.dp, FocusIncomeGreen.copy(alpha = 0.4f)),
+                            border = BorderStroke(1.dp, FocusIndigo.copy(alpha = 0.4f)),
                             elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_manual_sync_card")
                         ) {
                             Column(
                                 modifier = Modifier
@@ -1073,114 +1164,113 @@ fun ProfileSettingsScreen(
                                     .padding(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                                    modifier = Modifier.fillMaxWidth()
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = if (hasContactsPerm) {
-                                            "কন্টাক্ট সিঙ্ক: অনুমতি সক্রিয় (মোট ${BangladeshTime.toBengaliDigits(prospectCount.toString())}টি প্রস্পেক্ট)"
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Sync,
+                                            contentDescription = "ম্যানুয়াল সিঙ্ক",
+                                            tint = FocusIndigo
+                                        )
+                                        Text(
+                                            text = "ক্লাউড সিঙ্ক স্ট্যাটাস",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (manualSyncRemainingToday > 0) {
+                                            FocusIndigo.copy(alpha = 0.12f)
                                         } else {
-                                            "কন্টাক্ট সিঙ্ক: ফোনে সেভ করতে কন্টাক্ট অনুমতি প্রয়োজন"
-                                        },
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (hasContactsPerm) FocusIndigo else MaterialTheme.colorScheme.error,
-                                        modifier = Modifier
-                                            .padding(horizontal = 12.dp, vertical = 10.dp)
-                                            .testTag("settings_contacts_status_text")
-                                    )
-                                }
-
-                                OutlinedButton(
-                                    onClick = {
-                                        if (!PhoneContactsSyncManager.hasContactsPermission(context)) {
-                                            contactsPermLauncher.launch(PhoneContactsSyncManager.requiredPermissions())
-                                        } else {
-                                            scope.launch {
-                                                contactsSyncBusy = true
-                                                val synced = onSyncAllContactsNow?.invoke() ?: 0
-                                                contactsSyncBusy = false
-                                                permRevision += 1
-                                                onShowMessage(
-                                                    if (synced > 0) {
-                                                        "${BangladeshTime.toBengaliDigits(synced.toString())}টি প্রস্পেক্ট কন্টাক্ট লিস্টে সেভ/আপডেট হয়েছে"
-                                                    } else {
-                                                        "সকল প্রস্পেক্ট কন্টাক্ট লিস্টে আপ-টু-ডেট আছে"
-                                                    }
-                                                )
-                                            }
+                                            MaterialTheme.colorScheme.errorContainer
                                         }
-                                    },
-                                    enabled = !contactsSyncBusy,
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(1.dp, FocusIncomeGreen.copy(alpha = 0.6f)),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .testTag("settings_sync_contacts_button")
-                                ) {
-                                    Icon(
-                                        imageVector = if (hasContactsPerm) Icons.Filled.Sync else Icons.Filled.Contacts,
-                                        contentDescription = null,
-                                        tint = FocusIncomeGreen,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = if (contactsSyncBusy) {
-                                            "কন্টাক্ট সিঙ্ক হচ্ছে..."
-                                        } else if (hasContactsPerm) {
-                                            "সব প্রস্পেক্ট কন্টাক্টে সেভ ও যাচাই করুন"
-                                        } else {
-                                            "কন্টাক্ট অনুমতি দিন ও সব প্রস্পেক্ট সেভ করুন"
-                                        },
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = FocusIncomeGreen
-                                    )
+                                    ) {
+                                        Text(
+                                            text = "আজ বাকি: $quotaText",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (manualSyncRemainingToday > 0) {
+                                                FocusIndigo
+                                            } else {
+                                                MaterialTheme.colorScheme.onErrorContainer
+                                            },
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
                                 }
-                            }
-                        }
-                    }
-
-                    ProfileSettingsSection.AUTO_START -> {
-                        Card(
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            border = BorderStroke(1.dp, FocusIncomeGreen.copy(alpha = 0.4f)),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("settings_autostart_card")
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
+                                HorizontalDivider()
                                 Text(
-                                    text = "অ্যাপ বন্ধ থাকলেও কোনো বাড়তি অনুমোদন ছাড়াই বুট-স্টার্ট, ডোজ-প্রুফ অ্যালার্ম ও ১৫ মিনিটের ওয়াচডগ দিয়ে সময়মতো সব নোটিফিকেশন ও সিঙ্ক নিজে থেকেই চালু থাকে",
+                                    text = "পেন্ডিং তথ্য: ${pendingText}টি",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (pendingSyncCount > 0) FocusOrange else FocusIncomeGreen
+                                )
+                                Text(
+                                    text = if (lastSyncTimeLabelBdt.isNotBlank()) {
+                                        "সর্বশেষ সিঙ্ক: $lastSyncTimeLabelBdt"
+                                    } else {
+                                        "সর্বশেষ সিঙ্ক: এখনো সম্পন্ন হয়নি"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = FocusIncomeGreen.copy(alpha = 0.12f),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
+                                if (nextSyncSlotLabelBdt.isNotBlank()) {
                                     Text(
-                                        text = "ব্যাকগ্রাউন্ড অটো-স্টার্ট: স্বয়ংক্রিয়ভাবে সক্রিয় ✓ (অনুমোদনের প্রয়োজন নেই)",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = FocusIncomeGreen,
-                                        modifier = Modifier
-                                            .padding(horizontal = 12.dp, vertical = 10.dp)
-                                            .testTag("settings_autostart_status_text")
+                                        text = nextSyncSlotLabelBdt,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                }
+                                Text(
+                                    text = "বাংলাদেশ সময় অনুযায়ী দিনে সর্বোচ্চ ${BangladeshTime.toBengaliDigits(manualSyncMaxPerDay.toString())} বার ম্যানুয়াল সিঙ্ক করা যাবে। চেক-ইন অবস্থায় পরিবর্তন থাকলে প্রতি ২ ঘণ্টা পর পর স্বয়ংক্রিয়ভাবে সিঙ্ক হবে।",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (!isOnline) {
+                                    Text(
+                                        text = "বর্তমানে অফলাইন — ইন্টারনেট চালু করলে সিঙ্ক বাটন কাজ করবে।",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                                Button(
+                                    onClick = onTriggerManualSync,
+                                    enabled = isOnline && !isManualSyncing && manualSyncRemainingToday > 0,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_manual_sync_button")
+                                ) {
+                                    if (isManualSyncing) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("সিঙ্ক হচ্ছে...")
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Filled.Sync,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            if (manualSyncRemainingToday > 0) {
+                                                "এখনই সিঙ্ক করুন ($quotaText)"
+                                            } else {
+                                                "আজকের সিঙ্ক সীমা শেষ (০/${BangladeshTime.toBengaliDigits(manualSyncMaxPerDay.toString())})"
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }

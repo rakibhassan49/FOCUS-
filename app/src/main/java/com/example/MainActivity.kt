@@ -279,13 +279,13 @@ private fun FocusRootApp(
         if (activeUser != null && !startupShellReady) {
             val hasMatchingSnapshot = localSnapshot.isLoggedIn && localSnapshot.uid == activeUser.uid
             if (hasMatchingSnapshot) {
-                // ১) প্রথম ফ্রেমেই (< ১ সেকেন্ডে) আলাদা লোকাল স্টোরেজ থেকে আজকের প্রথম ১০টি ফলোআপ ও লগইন দেখাই
+                // ১) প্রথম ফ্রেমেই (< ১ সেকেন্ডে) আলাদা লোকাল স্টোরেজ থেকে লগইন, চেক-ইন/আউট ও ফলোআপ দেখাই
                 withFrameNanos { }
                 if (com.example.domain.perf.StartupTimingTracker.markFirstFrameDrawn()) {
                     runCatching { (context as? android.app.Activity)?.reportFullyDrawn() }
                 }
-                // ২) মেইন থ্রেড ব্লক না করে IO থ্রেডে লোকাল Room ও Firestore ক্যাশ ওয়ার্ম করি
-                withContext(Dispatchers.IO) {
+                // ২) মেইন থ্রেড ও শেল ট্রানজিশন ব্লক না করে অ্যাসিঙ্ক্রোনাস IO থ্রেডে ক্যাশ ওয়ার্ম করি (ANR রোধ)
+                scope.launch(Dispatchers.IO) {
                     com.example.domain.perf.StartupTimingTracker.measure("room_firestore_io_warmup") {
                         runCatching {
                             val firestore = FirebaseFirestore.getInstance(context.getString(R.string.firestore_database_id))
@@ -294,7 +294,6 @@ private fun FocusRootApp(
                         runCatching { FocusDatabase.getInstance(context.applicationContext) }
                     }
                 }
-                delay(60L)
             }
             startupShellReady = true
         }
@@ -459,6 +458,8 @@ private fun FocusMainShell(
     val ownAttendanceHistory by viewModel.ownAttendanceHistory.collectAsStateWithLifecycle()
     val lastBackupAtBdt by viewModel.lastBackupAtBdt.collectAsStateWithLifecycle()
     val diaryFeedbackMessage by viewModel.diaryFeedbackMessage.collectAsStateWithLifecycle()
+    val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
+    val isManualSyncing by viewModel.isManualSyncing.collectAsStateWithLifecycle()
     // গোয়েন ও জেমিনি সিস্টেমের সমস্ত রিয়্যাক্টিভ স্টেট সংগ্রহ
     val gwenSystemState by viewModel.gwenSystemState.collectAsStateWithLifecycle()
     val gwenTemplates by viewModel.gwenTemplates.collectAsStateWithLifecycle()
@@ -545,7 +546,7 @@ private fun FocusMainShell(
             runCatching { (context as? android.app.Activity)?.reportFullyDrawn() }
         }
         viewModel.markFirstFrameRendered()
-        delay(3500L)
+        delay(1500L)
         FocusNotificationHelper.scheduleBackgroundSync(context.applicationContext)
     }
 
@@ -960,49 +961,123 @@ private fun FocusMainShell(
         body: String = "",
         notifId: String = ""
     ) {
-        when (targetRoute) {
-            "messages" -> {
-                pendingChatTargetUid = targetId.ifBlank { senderUid }
+        val cleanRoute = targetRoute.trim()
+        val cleanId = targetId.trim()
+        when {
+            cleanRoute.startsWith("prospect_detail/") -> {
+                val pid = cleanRoute.removePrefix("prospect_detail/").trim().ifBlank { cleanId }
+                if (pid.isNotBlank()) {
+                    navController.navigate("prospect_detail/$pid") { launchSingleTop = true }
+                } else {
+                    navController.navigate("home") { launchSingleTop = true }
+                }
+            }
+            cleanRoute == "prospect_detail" -> {
+                if (cleanId.isNotBlank()) {
+                    navController.navigate("prospect_detail/$cleanId") { launchSingleTop = true }
+                } else {
+                    navController.navigate("home") { launchSingleTop = true }
+                }
+            }
+            cleanRoute.startsWith("prospect_edit/") -> {
+                val pid = cleanRoute.removePrefix("prospect_edit/").trim().ifBlank { cleanId }
+                if (pid.isNotBlank()) {
+                    navController.navigate("prospect_edit/$pid") { launchSingleTop = true }
+                } else {
+                    navController.navigate("home") { launchSingleTop = true }
+                }
+            }
+            cleanRoute == "prospect_edit" -> {
+                if (cleanId.isNotBlank()) {
+                    navController.navigate("prospect_edit/$cleanId") { launchSingleTop = true }
+                } else {
+                    navController.navigate("home") { launchSingleTop = true }
+                }
+            }
+            cleanRoute.startsWith("prospect_analysis/") -> {
+                val pid = cleanRoute.removePrefix("prospect_analysis/").trim().ifBlank { cleanId }
+                if (pid.isNotBlank()) {
+                    navController.navigate("prospect_analysis/$pid") { launchSingleTop = true }
+                } else {
+                    navController.navigate("home") { launchSingleTop = true }
+                }
+            }
+            cleanRoute == "prospect_analysis" -> {
+                if (cleanId.isNotBlank()) {
+                    navController.navigate("prospect_analysis/$cleanId") { launchSingleTop = true }
+                } else {
+                    navController.navigate("home") { launchSingleTop = true }
+                }
+            }
+            cleanRoute == "prospects" || cleanRoute == "prospect_list" -> {
+                if (cleanId.isNotBlank() && (ownProspects.any { it.id == cleanId } || teamProspects.any { it.id == cleanId })) {
+                    navController.navigate("prospect_detail/$cleanId") { launchSingleTop = true }
+                } else {
+                    navController.navigate("home") { launchSingleTop = true }
+                }
+            }
+            cleanRoute == "messages" -> {
+                pendingChatTargetUid = cleanId.ifBlank { senderUid }
                 navController.navigate("messages") { launchSingleTop = true }
             }
-            "profile" -> navController.navigate("profile") { launchSingleTop = true }
-            "add_prospect" -> navController.navigate("add_prospect") { launchSingleTop = true }
-            "dashboard" -> navController.navigate("dashboard") { launchSingleTop = true }
-            "challenge" -> navController.navigate("challenge") { launchSingleTop = true }
-            "school_tip" -> {
-                if (targetId.isNotBlank()) {
-                    viewModel.recordTipReadFromNotification(targetId)
-                    pendingSchoolTipId = targetId
+            cleanRoute == "profile" -> navController.navigate("profile") { launchSingleTop = true }
+            cleanRoute == "profile_settings" -> navController.navigate("profile_settings") { launchSingleTop = true }
+            cleanRoute == "add_prospect" -> navController.navigate("add_prospect") { launchSingleTop = true }
+            cleanRoute == "dashboard" || cleanRoute == "personal_dashboard" ->
+                navController.navigate("dashboard") { launchSingleTop = true }
+            cleanRoute == "challenge" -> navController.navigate("challenge") { launchSingleTop = true }
+            cleanRoute == "team" -> navController.navigate("team") { launchSingleTop = true }
+            cleanRoute == "school" -> navController.navigate("school") { launchSingleTop = true }
+            cleanRoute == "bima_manual" -> navController.navigate("bima_manual") { launchSingleTop = true }
+            cleanRoute == "news" -> navController.navigate("news") { launchSingleTop = true }
+            cleanRoute == "inventory" -> navController.navigate("inventory") { launchSingleTop = true }
+            cleanRoute == "calculator" -> navController.navigate("calculator") { launchSingleTop = true }
+            cleanRoute == "policy_search" -> navController.navigate("policy_search") { launchSingleTop = true }
+            cleanRoute == "admin" -> {
+                if (isAdmin) navController.navigate("admin") { launchSingleTop = true }
+                else navController.navigate("home") { launchSingleTop = true }
+            }
+            cleanRoute == "admin_gwen" -> {
+                if (isAdmin) navController.navigate("admin_gwen") { launchSingleTop = true }
+                else navController.navigate("home") { launchSingleTop = true }
+            }
+            cleanRoute == "school_tip" -> {
+                if (cleanId.isNotBlank()) {
+                    viewModel.recordTipReadFromNotification(cleanId)
+                    pendingSchoolTipId = cleanId
                 }
                 navController.navigate("school") { launchSingleTop = true }
             }
-            "app_update" -> {
+            cleanRoute == "app_update" -> {
                 showApkUpdateDialog = true
                 isApkUpdateDialogMinimized = false
             }
-            "yesterday_report" -> {
+            cleanRoute == "yesterday_report" -> {
                 yesterdayBriefReportDialog = viewModel.buildYesterdayBriefReport(
-                    targetDateIso = targetId.ifBlank { null }
+                    targetDateIso = cleanId.ifBlank { null }
                 )
             }
-            UserBehaviorCoach.ROUTE_ADMIN_MONTH_CLOSING -> {
+            cleanRoute == UserBehaviorCoach.ROUTE_ADMIN_MONTH_CLOSING -> {
                 handleClosingChangeDate(notifId)
             }
-            "meeting" -> {
+            cleanRoute == "meeting" -> {
                 pendingMeetingInvite = NotificationDeepLink(
                     notificationId = notifId,
-                    targetRoute = targetRoute,
-                    targetId = targetId,
+                    targetRoute = cleanRoute,
+                    targetId = cleanId,
                     title = title,
                     body = body,
                     autoJoin = false
                 )
             }
-            SmartPermissionPolicy.ROUTE_SMART_PERMISSIONS -> {
+            cleanRoute == SmartPermissionPolicy.ROUTE_SMART_PERMISSIONS -> {
                 navController.navigate("home") { launchSingleTop = true }
                 smartPermissionState.primaryMissing?.let { missing ->
                     requestMissingPermission(missing)
                 }
+            }
+            cleanId.isNotBlank() && (ownProspects.any { it.id == cleanId } || teamProspects.any { it.id == cleanId }) -> {
+                navController.navigate("prospect_detail/$cleanId") { launchSingleTop = true }
             }
             else -> navController.navigate("home") { launchSingleTop = true }
         }
@@ -1377,7 +1452,7 @@ private fun FocusMainShell(
                                         if (ownProspects.isNotEmpty()) {
                                             initialLoadWindow = false
                                         } else {
-                                            delay(1500L)
+                                            delay(if (initialLocalSnapshot.isLoggedIn) 250L else 450L)
                                             initialLoadWindow = false
                                         }
                                     }
@@ -1907,7 +1982,15 @@ private fun FocusMainShell(
                                         homeGwenCardEnabled = homeGwenCardEnabled,
                                         onToggleHomeGwenCard = viewModel::setHomeGwenCardEnabled,
                                         gwenHologramScale = gwenHologramScale,
-                                        onChangeGwenScale = viewModel::setGwenHologramScale
+                                        onChangeGwenScale = viewModel::setGwenHologramScale,
+                                        pendingSyncCount = pendingSyncCount,
+                                        manualSyncRemainingToday = syncStatus.manualRemainingToday,
+                                        manualSyncMaxPerDay = com.example.domain.sync.FocusSyncScheduler.MAX_MANUAL_SYNCS_PER_DAY,
+                                        lastSyncTimeLabelBdt = syncStatus.lastSyncTimeLabelBdt,
+                                        nextSyncSlotLabelBdt = syncStatus.nextScheduledSlotLabelBdt,
+                                        isManualSyncing = isManualSyncing,
+                                        isOnline = isOnline,
+                                        onTriggerManualSync = viewModel::triggerManualSyncFromSettings
                                     )
                                 }
 
@@ -2133,6 +2216,9 @@ private fun FocusMainShell(
                                         isTrainingRunning = isGwenTrainingRunning,
                                         lastTrainingError = gwenLastTrainingError,
                                         savedBackupApiKey = gwenBackupApiKey,
+                                        isUsingDefaultApiKey = remember(gwenBackupApiKey) {
+                                            GwenLocalKeyStore(context.applicationContext).isUsingDefaultBuildKey()
+                                        },
                                         gwenLiveThought = gwenCardLiveThought,
                                         onImageClickAvatar = viewModel::openGwenFullAvatarDialog,
                                         onCardClickAvatar = viewModel::cycleGwenCardThought,

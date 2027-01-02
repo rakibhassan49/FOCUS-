@@ -17,6 +17,7 @@ import com.google.firebase.Timestamp
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
@@ -533,6 +534,26 @@ class BehaviorCoachStore(context: Context) {
     }
 
     @Synchronized
+    fun containsNotification(uid: String, notificationId: String): Boolean {
+        if (uid.isBlank() || notificationId.isBlank()) return false
+        if (prefs.getString(KEY_ACTIVE_UID, "") == uid) {
+            return _coachNotifications.value.any { it.id == notificationId }
+        }
+        return readNotifications(uid).any { it.id == notificationId }
+    }
+
+    @Synchronized
+    fun localNotificationIds(uid: String): Set<String> {
+        if (uid.isBlank()) return emptySet()
+        val list = if (prefs.getString(KEY_ACTIVE_UID, "") == uid) {
+            _coachNotifications.value
+        } else {
+            readNotifications(uid)
+        }
+        return list.mapTo(HashSet()) { it.id }
+    }
+
+    @Synchronized
     fun deleteAll(uid: String) {
         if (uid.isBlank()) return
         writeNotifications(uid, emptyList())
@@ -914,37 +935,55 @@ class BehaviorCoachStore(context: Context) {
         private const val REQUEST_CODE_CHECKOUT_URGENT_BASE = 72550
         private const val REQUEST_CODE_MANDATORY_UPDATE_BASE = 72580
         private const val REQUEST_CODE_ADMIN_CLOSING_BASE = 72590
+
+        fun isLocalNotificationId(id: String): Boolean {
+            if (id.isBlank()) return false
+            return id.startsWith("coach_") ||
+                id.startsWith("gwen_") ||
+                id.startsWith("upd_") ||
+                id.startsWith("smart_perm_") ||
+                id.startsWith("local_") ||
+                id.startsWith("closing_")
+        }
     }
 }
 
 class BehaviorCoachReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val appCtx = context.applicationContext
-        val wakeLock = runCatching {
-            appCtx.getSystemService(PowerManager::class.java)
-                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FOCUS:CoachAlarm")
-                ?.apply { acquire(5_000L) }
-        }.getOrNull()
-        try {
-            if (intent?.action == BehaviorCoachStore.ACTION_ACK_CLOSING_TODAY) {
-                val uid = intent.getStringExtra(BehaviorCoachStore.EXTRA_UID).orEmpty()
-                val notifId = intent.getStringExtra(BehaviorCoachStore.EXTRA_NOTIF_ID).orEmpty()
-                if (uid.isNotBlank()) {
-                    BehaviorCoachStore(appCtx).acknowledgeClosingForToday(uid)
-                }
-                if (notifId.isNotBlank()) {
-                    runCatching {
-                        androidx.core.app.NotificationManagerCompat.from(appCtx).cancel(notifId.hashCode())
+        val pendingResult = goAsync()
+        val job = kotlinx.coroutines.SupervisorJob()
+        kotlinx.coroutines.CoroutineScope(job + kotlinx.coroutines.Dispatchers.IO).launch {
+            val wakeLock = runCatching {
+                appCtx.getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FOCUS:CoachAlarm")
+                    ?.apply { acquire(7_500L) }
+            }.getOrNull()
+            try {
+                kotlinx.coroutines.withTimeoutOrNull(7_000L) {
+                    if (intent?.action == BehaviorCoachStore.ACTION_ACK_CLOSING_TODAY) {
+                        val uid = intent.getStringExtra(BehaviorCoachStore.EXTRA_UID).orEmpty()
+                        val notifId = intent.getStringExtra(BehaviorCoachStore.EXTRA_NOTIF_ID).orEmpty()
+                        if (uid.isNotBlank()) {
+                            BehaviorCoachStore(appCtx).acknowledgeClosingForToday(uid)
+                        }
+                        if (notifId.isNotBlank()) {
+                            runCatching {
+                                androidx.core.app.NotificationManagerCompat.from(appCtx).cancel(notifId.hashCode())
+                            }
+                        }
+                        return@withTimeoutOrNull
                     }
+                    FocusNotificationHelper.ensureChannel(appCtx)
+                    FocusNotificationHelper.scheduleBackgroundSync(appCtx)
+                    BehaviorCoachStore(appCtx).evaluateAndDispatchForStoredUser()
+                    com.example.widget.FocusStatusWidgetProvider.refreshAllWidgets(appCtx)
                 }
-                return
+            } finally {
+                runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+                pendingResult.finish()
+                job.cancel()
             }
-            FocusNotificationHelper.ensureChannel(appCtx)
-            FocusNotificationHelper.scheduleBackgroundSync(appCtx)
-            BehaviorCoachStore(appCtx).evaluateAndDispatchForStoredUser()
-            com.example.widget.FocusStatusWidgetProvider.refreshAllWidgets(appCtx)
-        } finally {
-            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
         }
     }
 }

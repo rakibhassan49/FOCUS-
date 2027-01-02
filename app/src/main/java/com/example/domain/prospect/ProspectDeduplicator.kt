@@ -54,9 +54,11 @@ object ProspectDeduplicator {
             byId[p.id] = if (prev == null) p else pickBetter(prev, p)
         }
 
-        // Step 2: Normalized phone deduplication (connected components via phone->winner index)
+        // Step 2: Strict one-phone-one-prospect deduplication
+        // Any two records sharing an 11-digit normalized BD mobile number are merged into one,
+        // even if their names differ (same family sharing one number still maps to a single prospect).
         val result = ArrayList<Prospect>(byId.size)
-        val phoneToIndex = HashMap<String, Int>(byId.size * 2)
+        val phoneToIndices = HashMap<String, MutableList<Int>>(byId.size * 2)
 
         for (candidate in byId.values) {
             val phones = allNormalizedPhones(candidate)
@@ -64,15 +66,16 @@ object ProspectDeduplicator {
                 result.add(candidate)
                 continue
             }
-            val matchedIndices = phones.mapNotNull { phoneToIndex[it] }.distinct()
+            val matchedIndices = phones
+                .flatMap { phoneToIndices[it].orEmpty() }
+                .distinct()
             if (matchedIndices.isEmpty()) {
                 val idx = result.size
                 result.add(candidate)
-                phones.forEach { phoneToIndex[it] = idx }
+                phones.forEach { phoneToIndices.getOrPut(it) { ArrayList() }.add(idx) }
             } else {
                 val keepIdx = matchedIndices.min()
                 var winner = pickBetter(result[keepIdx], candidate)
-                // Merge any additional matched entries if candidate bridges two phone groups
                 for (otherIdx in matchedIndices) {
                     if (otherIdx != keepIdx) {
                         winner = pickBetter(winner, result[otherIdx])
@@ -81,7 +84,7 @@ object ProspectDeduplicator {
                 }
                 result[keepIdx] = winner
                 val allPhones = phones + allNormalizedPhones(winner)
-                allPhones.forEach { phoneToIndex[it] = keepIdx }
+                allPhones.forEach { phoneToIndices.getOrPut(it) { ArrayList() }.add(keepIdx) }
             }
         }
 

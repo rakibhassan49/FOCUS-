@@ -106,11 +106,28 @@ class GwenRepository(context: Context) {
             "body" to safeBody,
             "targetRoute" to tpl.targetRoute.trim().ifBlank { "home" }.take(80),
             "easterStage" to tpl.easterStage.coerceIn(0L, 20L),
+            "mood" to tpl.mood.trim().ifBlank { "NORMAL" }.uppercase().take(32),
+            "reasonBn" to tpl.reasonBn.trim().take(500),
             "createdDateBdt" to dateBdt.ifBlank { BangladeshTime.todayIso() }.take(20),
             "isActive" to tpl.isActive,
             "isVerified" to tpl.isVerified,
             "updatedAt" to FieldValue.serverTimestamp()
         )
+    }
+
+    suspend fun clearAllTemplatesForCleanReset() {
+        store.clearAllTemplates()
+        val firestore = db ?: return
+        runCatching {
+            val snap = firestore.collection(COL_TEMPLATES).get().await()
+            if (snap.documents.isNotEmpty()) {
+                snap.documents.chunked(400).forEach { chunk ->
+                    val batch = firestore.batch()
+                    chunk.forEach { batch.delete(it.reference) }
+                    batch.commit().await()
+                }
+            }
+        }.onFailure { Log.w(TAG, "clearAllTemplatesForCleanReset remote failed", it) }
     }
 
     /**
@@ -466,7 +483,7 @@ class GwenRepository(context: Context) {
         totalCollectedRecords: Long? = null
     ): GwenSystemState {
         val current = store.systemState.value
-        val startedMs = if (current.startedAtMs > 0L) current.startedAtMs else BangladeshTime.nowEpochMs()
+        val startedMs = GwenAvatarProgressionPolicy.effectiveGlobalStartEpochMs(current.startedAtMs)
         val ageMonths = GwenAvatarProgressionPolicy.computeAgeMonthsFromEpoch(startedMs).toLong()
         val ageYears = GwenAvatarProgressionPolicy.computeGwenAgeYears(startedMs, ageMonths)
         val iqCap = GwenIqEvaluator.iqCapForAgeYears(ageYears)
@@ -693,7 +710,7 @@ class GwenRepository(context: Context) {
         allTemplatesForIq: List<GwenTemplate> = emptyList(),
         recentFeedbackForIq: List<GwenFeedbackEntry> = emptyList()
     ): GwenSystemState {
-        val startedMs = if (currentState.startedAtMs > 0L) currentState.startedAtMs else BangladeshTime.nowEpochMs()
+        val startedMs = GwenAvatarProgressionPolicy.effectiveGlobalStartEpochMs(currentState.startedAtMs)
         val ageMonths = GwenAvatarProgressionPolicy.computeAgeMonthsFromEpoch(startedMs).toLong()
         val ageYears = GwenAvatarProgressionPolicy.computeGwenAgeYears(startedMs, ageMonths)
         val usersOver1m = GwenAvatarProgressionPolicy.filterUsersOverOneMonth(allAnalytics).size.toLong()
@@ -1080,6 +1097,8 @@ class GwenRepository(context: Context) {
                         put("body", t.body)
                         put("targetRoute", t.targetRoute)
                         put("easterStage", t.easterStage)
+                        put("mood", t.mood)
+                        put("reasonBn", t.reasonBn)
                         put("createdDateBdt", t.createdDateBdt)
                         put("isActive", t.isActive)
                         put("isVerified", t.isVerified)
@@ -1092,29 +1111,13 @@ class GwenRepository(context: Context) {
         @Synchronized
         fun removeTemplate(templateId: String) {
             val remaining = templates.value.filterNot { it.id == templateId || it.docId == templateId }
-            templates.value = remaining
-            val arr = JSONArray()
-            remaining.forEach { t ->
-                arr.put(
-                    JSONObject().apply {
-                        put("id", t.id.ifBlank { t.docId })
-                        put("kind", t.kind)
-                        put("minLevel", t.minLevel)
-                        put("maxLevel", t.maxLevel)
-                        put("targetGender", t.targetGender)
-                        put("triggerType", t.triggerType)
-                        put("timeSlotBdt", t.timeSlotBdt)
-                        put("title", t.title)
-                        put("body", t.body)
-                        put("targetRoute", t.targetRoute)
-                        put("easterStage", t.easterStage)
-                        put("createdDateBdt", t.createdDateBdt)
-                        put("isActive", t.isActive)
-                        put("isVerified", t.isVerified)
-                    }
-                )
-            }
-            prefs.edit().putString(KEY_TEMPLATES, arr.toString()).apply()
+            persistTemplates(remaining)
+        }
+
+        @Synchronized
+        fun clearAllTemplates() {
+            templates.value = emptyList()
+            prefs.edit().remove(KEY_TEMPLATES).apply()
         }
 
         private fun loadTemplates(): List<GwenTemplate> {
@@ -1139,6 +1142,8 @@ class GwenRepository(context: Context) {
                                 body = o.optString("body"),
                                 targetRoute = o.optString("targetRoute", "home"),
                                 easterStage = o.optLong("easterStage", 0L),
+                                mood = o.optString("mood", "NORMAL").ifBlank { "NORMAL" },
+                                reasonBn = o.optString("reasonBn"),
                                 createdDateBdt = o.optString("createdDateBdt"),
                                 isActive = o.optBoolean("isActive", true),
                                 isVerified = o.optBoolean("isVerified", false)

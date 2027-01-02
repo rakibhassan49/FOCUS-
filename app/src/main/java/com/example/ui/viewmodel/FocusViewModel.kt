@@ -70,6 +70,8 @@ import com.example.domain.policy.LifeInsuranceCompany
 import com.example.domain.policy.PolicySearchQuery
 import com.example.domain.policy.PolicySearchResult
 import com.example.domain.policy.PolicySearchUiState
+import com.example.domain.sync.FocusSyncScheduler
+import com.example.domain.sync.FocusSyncStatusSnapshot
 import com.example.domain.time.BangladeshTime
 import com.example.domain.update.ApkDownloadState
 import com.example.domain.update.ApkUpdateManager
@@ -125,6 +127,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
 import java.time.LocalDate
@@ -241,6 +244,13 @@ class FocusViewModel(
     private val gwenTeacherService: GwenGeminiTeacherService by lazy {
         GwenGeminiTeacherService(backupKeyProvider = { gwenKeyStore?.getBackupApiKey().orEmpty() })
     }
+    private val syncScheduler: FocusSyncScheduler? = appContext?.let {
+        FocusSyncScheduler.getInstance(it)
+    }
+    val syncStatus: StateFlow<FocusSyncStatusSnapshot> =
+        syncScheduler?.snapshot ?: MutableStateFlow(FocusSyncStatusSnapshot())
+    private val _isManualSyncing = MutableStateFlow(false)
+    val isManualSyncing: StateFlow<Boolean> = _isManualSyncing.asStateFlow()
 
     val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
 
@@ -351,6 +361,12 @@ class FocusViewModel(
                 }.onFailure { err ->
                     Log.w("FocusVM", "Offline sync batch failed", err)
                 }.getOrDefault(0)
+                val remaining = runCatching {
+                    offlineSyncRepo.observePendingSyncCount(currentUserId).first()
+                }.getOrDefault(pendingSyncCount.value)
+                syncScheduler?.markSyncCompleted(
+                    stillHasPending = remaining > 0 || offlineSyncRepo.lastSyncIssueMessage != null
+                )
                 if (synced > 0 && showBanner) {
                     _statusBanner.value = "অফলাইনে যুক্ত/পরিবর্তিত ${BangladeshTime.toBengaliDigits(synced.toString())}টি তথ্য সিঙ্ক হয়েছে"
                 } else if (showBanner) {
@@ -364,11 +380,68 @@ class FocusViewModel(
         }
     }
 
+    fun triggerManualSyncFromSettings() {
+        val scheduler = syncScheduler
+        if (!isOnline.value) {
+            _statusBanner.value = "ইন্টারনেট সংযোগ নেই — অনলাইন হলে আবার চেষ্টা করুন"
+            return
+        }
+        if (_isManualSyncing.value || offlineSyncInFlight.get()) {
+            _statusBanner.value = "সিঙ্ক ইতোমধ্যে চলছে, একটু অপেক্ষা করুন"
+            return
+        }
+        if (scheduler != null && !scheduler.consumeManualSync()) {
+            _statusBanner.value = "আজকের ম্যানুয়াল সিঙ্কের সীমা (৩/৩) শেষ — আগামীকাল বাংলাদেশ সময় অনুযায়ী আবার চালু হবে"
+            return
+        }
+        if (!offlineSyncInFlight.compareAndSet(false, true)) {
+            _statusBanner.value = "সিঙ্ক ইতোমধ্যে চলছে, একটু অপেক্ষা করুন"
+            return
+        }
+        _isManualSyncing.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val synced = runCatching {
+                    offlineSyncRepo.syncPendingToFirestore(
+                        actor = userProfile.value,
+                        cycleEndDay = appSettings.value.cycleEndDay.toInt(),
+                        isAdmin = _isAdmin.value,
+                        appSettings = appSettings.value
+                    )
+                }.onFailure { err ->
+                    Log.w("FocusVM", "Manual sync failed", err)
+                }.getOrDefault(0)
+                val remaining = runCatching {
+                    offlineSyncRepo.observePendingSyncCount(currentUserId).first()
+                }.getOrDefault(pendingSyncCount.value)
+                scheduler?.markSyncCompleted(
+                    stillHasPending = remaining > 0 || offlineSyncRepo.lastSyncIssueMessage != null
+                )
+                val remQuota = scheduler?.refresh()?.remainingBadgeBn() ?: "০/৩"
+                _statusBanner.value = when {
+                    synced > 0 && remaining == 0 ->
+                        "${BangladeshTime.toBengaliDigits(synced.toString())}টি তথ্য সফলভাবে সিঙ্ক হয়েছে (বাকি: $remQuota)"
+                    synced > 0 && remaining > 0 ->
+                        "${BangladeshTime.toBengaliDigits(synced.toString())}টি সিঙ্ক হয়েছে, এখনো ${BangladeshTime.toBengaliDigits(remaining.toString())}টি বাকি (বাকি: $remQuota)"
+                    offlineSyncRepo.lastSyncIssueMessage != null ->
+                        offlineSyncRepo.lastSyncIssueMessage
+                    remaining == 0 ->
+                        "সব তথ্য আগেই আপডেট আছে (আজকের বাকি: $remQuota)"
+                    else ->
+                        "সিঙ্ক সম্পন্ন হয়নি — পরে আবার চেষ্টা করুন (বাকি: $remQuota)"
+                }
+            } finally {
+                _isManualSyncing.value = false
+                offlineSyncInFlight.set(false)
+            }
+        }
+    }
+
     fun markFirstFrameRendered() {
         if (!secondaryUnlockScheduled) {
             secondaryUnlockScheduled = true
             viewModelScope.launch {
-                delay(1500L)
+                delay(300L)
                 if (_secondaryStreamsReady.compareAndSet(expect = false, update = true)) {
                     com.example.domain.perf.StartupTimingTracker.markStageOnce("secondary_streams_unlocked")
                 }
@@ -705,21 +778,16 @@ class FocusViewModel(
         ownGwenAnalytics,
         allGwenAnalyticsForAdmin
     ) { raw, iqSnap, ownA, allA ->
-        val unifiedIq = iqSnap.iqScore.coerceIn(0.0, com.example.domain.gwen.GwenIqEvaluator.MAX_IQ)
+        val unifiedIq = (if (raw.iqScore > 0.0) raw.iqScore else iqSnap.iqScore)
+            .coerceIn(0.0, com.example.domain.gwen.GwenIqEvaluator.MAX_IQ)
         val teamMetrics = when {
             allA.isNotEmpty() -> GwenAvatarProgressionPolicy.computeReconciledTeamMetrics(allA)
             ownA != null -> GwenAvatarProgressionPolicy.computeReconciledTeamMetrics(listOf(ownA))
             else -> null
         }
-        val realSuccess = if (iqSnap.sentNotificationsCount > 0L) {
-            iqSnap.successRatePct
-        } else {
-            teamMetrics?.avgSuccessPct ?: 0.0
-        }
-        val startedMs = raw.startedAtMs
-        val ageMonths = if (startedMs > 0L) {
-            GwenAvatarProgressionPolicy.computeAgeMonthsFromEpoch(startedMs).toLong()
-        } else raw.ageMonths
+        val realSuccess = teamMetrics?.avgSuccessPct ?: 0.0
+        val startedMs = GwenAvatarProgressionPolicy.effectiveGlobalStartEpochMs(raw.startedAtMs)
+        val ageMonths = GwenAvatarProgressionPolicy.computeAgeMonthsFromEpoch(startedMs).toLong()
         val evaluatedLevel = GwenAvatarProgressionPolicy.evaluateLevel(
             ageMonths = ageMonths.toInt(),
             iqScore = unifiedIq,
@@ -727,6 +795,7 @@ class FocusViewModel(
         ).toLong()
         val normalized = raw.copy(
             level = evaluatedLevel,
+            startedAtMs = startedMs,
             ageMonths = ageMonths,
             iqScore = unifiedIq,
             successRatePct = realSuccess
@@ -1185,16 +1254,54 @@ class FocusViewModel(
     init {
         // Fallback safety unlock so secondary flows always activate shortly after cold start
         viewModelScope.launch {
-            delay(3500L)
+            delay(800L)
             markFirstFrameRendered()
         }
-        // ভারী গোয়েন JSON স্টোরগুলো মেইন থ্রেড থেকে সরিয়ে ব্যাকগ্রাউন্ড IO-তে ওয়ার্ম ও বাইন্ড করা
+        // ভারী গোয়েন JSON স্টোরগুলো মেইন থ্রেড থেকে সরিয়ে দ্রুত ব্যাকগ্রাউন্ড IO-তে ওয়ার্ম ও বাইন্ড করা
         viewModelScope.launch(Dispatchers.IO) {
             _secondaryStreamsReady.first { it }
-            delay(1500L)
+            delay(250L)
             com.example.domain.perf.StartupTimingTracker.beginSpan("gwen_stores_warmup_io")
             gwenPointIqEngine?.let { eng ->
                 launch { eng.snapshot.collect { _gwenPointIqSnapshot.value = it } }
+            }
+            // ক্লাউড Firestore meta থেকে IQ স্থায়ীভাবে রিস্টোর (অ্যাপ আপডেট/রিইন্সটলে কখনো ০ হবে না)
+            launch {
+                centralBrainMeta.filterNotNull().collect { meta ->
+                    val ageYears = currentGwenAgeYears()
+                    gwenPointIqEngine?.syncFromCloudMeta(
+                        cloudResetVersion = meta.resetEpochVersion,
+                        cloudTotalPoints = meta.totalPoints,
+                        cloudSentencesLearned = meta.sentencesLearnedCount,
+                        cloudSelfApproved = meta.selfApprovedCount,
+                        cloudSelfRejected = meta.selfRejectedCount,
+                        cloudSentNotifs = meta.sentNotificationsCount,
+                        cloudOkNotifs = meta.successfulNotificationsCount,
+                        cloudBufferOk = meta.bufferSuccessCount,
+                        cloudDismissedMute = meta.dismissedMuteCount,
+                        cloudIgnored = meta.ignoredCount,
+                        ageYears = ageYears
+                    )
+                }
+            }
+            // কেবল একবারই (resetEpochVersion < 2 হলে) অ্যাডমিনের মাধ্যমে ক্লাউড ও লোকাল সংলাপ/টেমপ্লেট/IQ ক্লিন রিসেট
+            launch {
+                val adminNow = isAdmin.first { it }
+                if (adminNow) {
+                    val resetRes = centralBrainRepo?.performOneTimeGlobalCleanResetIfNeeded(
+                        com.example.domain.gwen.GwenPointIqEngine.CLEAN_RESET_VERSION
+                    )
+                    if (resetRes?.getOrNull() == true) {
+                        gwenBrainStore?.forceClearAllBrainData(
+                            com.example.domain.gwen.GwenLocalBrainStore.BRAIN_RESET_VERSION
+                        )
+                        gwenRepo?.clearAllTemplatesForCleanReset()
+                        gwenPointIqEngine?.forceResetAll(
+                            com.example.domain.gwen.GwenPointIqEngine.CLEAN_RESET_VERSION,
+                            currentGwenAgeYears()
+                        )
+                    }
+                }
             }
             gwenQuotaManager?.let { qm ->
                 launch { qm.snapshot.collect { _gwenQuotaSnapshot.value = it } }
@@ -1480,9 +1587,10 @@ class FocusViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             notifications.collect { list ->
                 if (isOnline.value) {
+                    val localIds = behaviorCoachStore?.localNotificationIds(currentUserId).orEmpty()
                     mirrorListToJsonCache(
                         "notifications",
-                        list.filterNot { it.id.startsWith("coach_") },
+                        list.filterNot { BehaviorCoachStore.isLocalNotificationId(it.id) || it.id in localIds },
                         OfflineJsonCache::encodeNotifications
                     )
                 }
@@ -1602,17 +1710,22 @@ class FocusViewModel(
                 }
         }
 
-        // অনলাইনে থাকা অবস্থায় কোনো পেন্ডিং মিউটেশন জমে থাকলে তাৎক্ষণিক স্বয়ংক্রিয় পুনঃচেষ্টা (প্রতি ২৫ সেকেন্ডে)
+        // বাংলাদেশ সময়ভিত্তিক স্মার্ট সিঙ্ক শিডিউলার (প্রতি ৬০ সেকেন্ডে শর্ত যাচাই — ২ ঘণ্টা পর পর ও রাত ৮টার পরের স্লট)
         viewModelScope.launch(Dispatchers.IO) {
             _secondaryStreamsReady.first { it }
-            combine(isOnline, pendingSyncCount) { online, count -> online && count > 0 }
-                .distinctUntilChanged()
-                .collectLatest { shouldSync ->
-                    while (shouldSync && isOnline.value && pendingSyncCount.value > 0) {
+            while (true) {
+                if (isOnline.value) {
+                    val scheduler = syncScheduler
+                    val shouldRun = scheduler?.shouldRunAutoSync(
+                        isCheckedIn = todayAttendance.value?.isCheckedIn == true,
+                        pendingCount = pendingSyncCount.value
+                    ) ?: (pendingSyncCount.value > 0)
+                    if (shouldRun) {
                         triggerOfflineSyncNow(showBanner = false)
-                        delay(25_000L)
                     }
                 }
+                delay(60_000L)
+            }
         }
         // দিনে (বাংলাদেশ সময় অনুযায়ী) প্রথমবার স্টার্টআপের পর নিউজ অটোমেটিক লোড ও অফলাইনে সংরক্ষণ
         viewModelScope.launch(Dispatchers.IO) {
@@ -2410,7 +2523,13 @@ class FocusViewModel(
                     val dup = checkDuplicatePhone(norm)
                     if (dup != null) {
                         val ownerLbl = dup.ownerName.ifBlank { "আপনি/টিম সদস্য" }
-                        _statusBanner.value = "এই মোবাইল নাম্বারটি আগেই যুক্ত আছে ($ownerLbl) — ডুপ্লিকেট প্রস্পেক্ট যোগ করা হবে না"
+                        val dateBn = if (dup.createdDateBdt.length == 10) {
+                            BangladeshTime.formatDisplayDate(dup.createdDateBdt)
+                        } else {
+                            ""
+                        }
+                        val detailLbl = if (dateBn.isNotBlank()) "$ownerLbl • যুক্তের তারিখ: $dateBn" else ownerLbl
+                        _statusBanner.value = "এই মোবাইল নাম্বারটি আগেই যুক্ত আছে ($detailLbl) — ডুপ্লিকেট প্রস্পেক্ট যোগ করা হবে না"
                         return@launch
                     }
                 }
@@ -2503,6 +2622,7 @@ class FocusViewModel(
                     ),
                     syncStatus = SyncStatus.PENDING_CREATE
                 )
+                syncScheduler?.markDirty()
                 _statusBanner.value = bannerMessage
                 onSuccess(localId)
             }
@@ -2587,13 +2707,18 @@ class FocusViewModel(
                     familyResponsibilityStatus = safeFamResp,
                     meetingAccessibility = safeMeetingAcc
                 )
-                // Mirror full prospect into Room immediately so UI and offline cache stay consistent
+                // Save full prospect into Room accurately: SYNCED only when server confirmed, else PENDING_UPDATE under real doc id
                 runCatching {
-                    offlineSyncRepo.mirrorRemoteClientsToRoom(
-                        ownerUid = user.uid,
-                        remoteProspects = listOf(createdProspect),
-                        allowPruneDeleted = false
-                    )
+                    if (outcome.serverConfirmed) {
+                        offlineSyncRepo.mirrorRemoteClientsToRoom(
+                            ownerUid = user.uid,
+                            remoteProspects = listOf(createdProspect),
+                            allowPruneDeleted = false
+                        )
+                    } else {
+                        offlineSyncRepo.saveLocalPendingUpdateWithId(createdProspect)
+                        syncScheduler?.markDirty()
+                    }
                 }
                 appContext?.let { ctx ->
                     PhoneContactsSyncManager.upsertProspectContact(ctx, createdProspect)
@@ -2612,8 +2737,8 @@ class FocusViewModel(
                     }
                     fsCode == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
                         fsCode == com.google.firebase.firestore.FirebaseFirestoreException.Code.INVALID_ARGUMENT -> {
-                        Log.e("FocusVM", "Server rejected createProspect ($fsCode)", err)
-                        _statusBanner.value = "সার্ভার প্রস্পেক্টটি গ্রহণ করেনি (${fsCode.name}): তথ্য বা লগইন যাচাই করে আবার চেষ্টা করুন"
+                        Log.e("FocusVM", "Server rejected createProspect ($fsCode) — keeping safely in Room", err)
+                        persistLocallyAndReturn("সার্ভার সাময়িকভাবে গ্রহণ করেনি — ফোনে নিরাপদে সংরক্ষিত হয়েছে")
                     }
                     else -> {
                         // অনলাইন সার্ভারে অস্থায়ী নেটওয়ার্ক ত্রুটি হলে প্রস্পেক্ট যেন হারিয়ে না যায় সেজন্য লোকাল রুম ডেটাবেজে সেভ করা হচ্ছে
@@ -2688,6 +2813,7 @@ class FocusViewModel(
                 offlineSyncRepo.saveLocalMutation(updated, isNew = prospect.id.startsWith("offline_"))
             }
 
+            syncScheduler?.markDirty()
             if (isOfflineTarget) {
                 if (!directHistoryType.isNullOrBlank() && !directHistoryDesc.isNullOrBlank()) {
                     recordLocalHistory(
@@ -2701,16 +2827,16 @@ class FocusViewModel(
                 return@launch
             }
 
-            val res = prospectRepo.updateProspectFields(
+            val res = prospectRepo.updateProspectFieldsWithOutcome(
                 prospect = prospect,
                 actor = actor,
                 updates = updates,
                 historyEventType = directHistoryType,
                 historyDescription = directHistoryDesc
             )
-            if (res.isSuccess && prospect.ownerUid == currentUserId && !prospect.id.startsWith("offline_")) {
+            if (res.getOrNull() == true && prospect.ownerUid == currentUserId && !prospect.id.startsWith("offline_")) {
                 offlineSyncRepo.markClientSynced(prospect.id)
-            } else if (!res.isSuccess) {
+            } else if (res.isFailure) {
                 Log.w("FocusVM", "Cloud updateProspectFields failed for ${prospect.id}", res.exceptionOrNull())
                 if (!directHistoryType.isNullOrBlank() && !directHistoryDesc.isNullOrBlank()) {
                     recordLocalHistory(
@@ -2721,13 +2847,10 @@ class FocusViewModel(
                         pendingSync = true
                     )
                 }
-                _statusBanner.value = "সার্ভারে আপডেট করা যায়নি — ফোনে সংরক্ষিত আছে, পুনঃচেষ্টা চলছে"
-                if (isOnline.value) {
-                    viewModelScope.launch(Dispatchers.IO) {
-                        delay(3000L)
-                        triggerOfflineSyncNow(showBanner = false)
-                    }
-                }
+                syncScheduler?.markDirty()
+                _statusBanner.value = "সার্ভারে আপডেট করা যায়নি — ফোনে নিরাপদে সংরক্ষিত আছে"
+            } else {
+                syncScheduler?.markDirty()
             }
         }
     }
@@ -3373,24 +3496,26 @@ class FocusViewModel(
                 description = histDesc,
                 pendingSync = true
             )
+            syncScheduler?.markDirty()
             if (offlineTarget) {
                 _statusBanner.value = bannerWithOfflineHint("নতুন মন্তব্য সংরক্ষণ করা হয়েছে")
                 return@launch
             }
-            val res = prospectRepo.addHistoryNote(
+            val res = prospectRepo.addHistoryNoteWithOutcome(
                 prospect = latest,
                 actor = actor,
                 eventType = "COMMENT",
                 description = histDesc,
                 alsoUpdateLastComment = clean
             )
-            if (res.isSuccess) {
+            if (res.getOrNull() == true) {
                 offlineSyncRepo.markHistorySynced(localHistId)
                 if (latest.ownerUid == currentUserId) {
                     offlineSyncRepo.markClientSynced(latest.id)
                 }
                 _statusBanner.value = "নতুন মন্তব্য সংরক্ষণ করা হয়েছে"
             } else {
+                syncScheduler?.markDirty()
                 _statusBanner.value = "অফলাইন ক্যাশে মন্তব্য সংরক্ষণ করা হয়েছে"
             }
         }
@@ -3477,22 +3602,24 @@ class FocusViewModel(
                 if (finalComment.isNotEmpty()) "কলের মন্তব্য সংরক্ষণ করা হয়েছে" else "কলের তথ্য সংরক্ষণ করা হয়েছে"
             )
 
+            syncScheduler?.markDirty()
             if (offlineTarget) return@launch
 
-            val res = prospectRepo.updateProspectFields(
+            val res = prospectRepo.updateProspectFieldsWithOutcome(
                 prospect = latest,
                 actor = actor,
                 updates = updates,
                 historyEventType = "CALL",
                 historyDescription = desc
             )
-            if (res.isSuccess) {
+            if (res.getOrNull() == true) {
                 offlineSyncRepo.markHistorySynced(localHistId)
                 if (latest.ownerUid == currentUserId) {
                     offlineSyncRepo.markClientSynced(latest.id)
                 }
             } else {
-                Log.w("FocusVM", "Cloud CALL update failed for ${latest.id}; queued for retry", res.exceptionOrNull())
+                syncScheduler?.markDirty()
+                Log.w("FocusVM", "Cloud CALL update not confirmed for ${latest.id}; kept pending", res.exceptionOrNull())
             }
         }
     }
@@ -3514,27 +3641,28 @@ class FocusViewModel(
             }
             if (!isOnline.value || prospect.id.startsWith("offline_")) {
                 offlineSyncRepo.markClientDeletedOffline(prospect.id)
+                syncScheduler?.markDirty()
                 _statusBanner.value = bannerWithOfflineHint(baseSuccessMsg)
                 onDeleted()
                 return@launch
             }
-            offlineSyncRepo.deleteLocalClient(prospect.id)
-            val res = prospectRepo.deleteProspect(
+            offlineSyncRepo.saveLocalMutation(prospect, isNew = false)
+            offlineSyncRepo.markClientDeletedOffline(prospect.id)
+            syncScheduler?.markDirty()
+            val res = prospectRepo.deleteProspectWithOutcome(
                 prospect = prospect,
                 actor = actor,
                 isAdmin = _isAdmin.value
             )
-            res.onSuccess {
+            if (res.getOrNull() == true) {
+                offlineSyncRepo.deleteLocalClient(prospect.id)
                 _statusBanner.value = baseSuccessMsg
                 onDeleted()
-            }.onFailure {
-                // Queue deletion in Room so it never stays stuck on failure
-                offlineSyncRepo.saveLocalMutation(prospect, isNew = false)
-                offlineSyncRepo.markClientDeletedOffline(prospect.id)
+            } else {
                 _statusBanner.value = if (contactDeleted) {
                     "কন্টাক্ট ডিলেট হয়েছে ও অফলাইনে প্রস্পেক্ট ডিলেট চিহ্নিত"
                 } else {
-                    "অফলাইনে ডিলেট চিহ্নিত — নেট পেলে সিঙ্ক হবে"
+                    "অফলাইনে ডিলেট চিহ্নিত — সার্ভারে সিঙ্ক হলে চূড়ান্ত হবে"
                 }
                 onDeleted()
             }
@@ -3571,6 +3699,7 @@ class FocusViewModel(
                 )
                 res.onSuccess { checkedIn ->
                     if (checkedIn) {
+                        syncScheduler?.recordCheckIn()
                         behaviorCoachStore?.recordCheckInEvent(
                             uid = user.uid,
                             userName = user.name,
@@ -3578,12 +3707,20 @@ class FocusViewModel(
                             challengeActiveToday = ctx.first
                         )
                     } else {
+                        syncScheduler?.recordCheckOut()
                         behaviorCoachStore?.recordCheckOutEvent(
                             uid = user.uid,
                             userName = user.name,
                             isActive = user.isActive,
                             challengeActiveToday = ctx.first
                         )
+                    }
+                    if (isOnline.value && syncScheduler?.shouldRunAutoSync(
+                            isCheckedIn = checkedIn,
+                            pendingCount = pendingSyncCount.value
+                        ) == true
+                    ) {
+                        triggerOfflineSyncNow(showBanner = false)
                     }
                     dispatchPendingLeaderAlerts(user)
                     val optimisticAtt = (todayAttendance.value ?: AttendanceRecord(uid = user.uid, dateBdt = BangladeshTime.todayIso()))
@@ -3636,12 +3773,20 @@ class FocusViewModel(
                 )
                 res.onSuccess { checkedIn ->
                     if (!checkedIn) {
+                        syncScheduler?.recordCheckOut()
                         behaviorCoachStore?.recordCheckOutEvent(
                             uid = user.uid,
                             userName = user.name,
                             isActive = user.isActive,
                             challengeActiveToday = true
                         )
+                    }
+                    if (isOnline.value && syncScheduler?.shouldRunAutoSync(
+                            isCheckedIn = checkedIn,
+                            pendingCount = pendingSyncCount.value
+                        ) == true
+                    ) {
+                        triggerOfflineSyncNow(showBanner = false)
                     }
                     dispatchPendingLeaderAlerts(user)
                     val optimisticAtt = (todayAttendance.value ?: AttendanceRecord(uid = user.uid, dateBdt = BangladeshTime.todayIso()))
@@ -4940,20 +5085,17 @@ class FocusViewModel(
                     attachments = ephemeralFiles
                 )
                 repo.saveAdminChatMessage(sender = "GEMINI", text = liveResp.text)
-                var chatAddedWords = 0
                 var chatAddedSentences = 0
-                // চ্যাট উত্তরে যদি ৫-কী ব্রেইন JSON থাকে, তবে সরাসরি একই parse+merge পাইপলাইনে সেভ করা হবে
-                if (liveResp.text.contains("new_words") || liveResp.text.contains("dialogues") || liveResp.text.contains("behavior_rules")) {
+                // চ্যাট উত্তরে যদি ব্রেইন JSON থাকে, তবে সরাসরি একই parse+merge পাইপলাইনে সেভ করা হবে (শেখা শব্দ বাদ)
+                if (liveResp.text.contains("dialogues") || liveResp.text.contains("behavior_rules")) {
                     runCatching {
                         val parsed = GwenGeminiTeacherService.parseBrainPayloadJson(liveResp.text, BangladeshTime.todayIso())
                         if (parsed.totalIncoming > 0) {
                             gwenBrainStore?.mergeBrainPayload(parsed, source = "DIRECT_ADMIN_CHAT_JSON")?.let { res ->
-                                chatAddedWords = res.addedWords
                                 chatAddedSentences = res.addedDialogues
                                 val ageYears = currentGwenAgeYears()
-                                gwenPointIqEngine?.recordWordsLearned(res.addedWords, ageYears)
                                 gwenPointIqEngine?.recordSentencesLearned(res.addedDialogues, ageYears)
-                                _statusBanner.value = "চ্যাট থেকে গোয়েনের ব্রেইনে ${BangladeshTime.toBengaliDigits(res.totalAdded.toString())}টি নতুন আইটেম যুক্ত হয়েছে!"
+                                _statusBanner.value = "চ্যাট থেকে গোয়েনের ব্রেইনে ${BangladeshTime.toBengaliDigits(res.addedDialogues.toString())}টি নতুন সংলাপ যুক্ত হয়েছে!"
                             }
                         }
                     }
@@ -4963,7 +5105,7 @@ class FocusViewModel(
                     repo.recordAdminChatApiUsage(gwenSystemState.value, hit429 = false)
                     gwenQuotaManager?.recordSuccessfulApiCall(
                         isAutoTraining = false,
-                        addedWords = chatAddedWords,
+                        addedWords = 0,
                         addedSentences = chatAddedSentences
                     )
                 }
@@ -5408,14 +5550,18 @@ class FocusViewModel(
         val clean = rawKey.trim()
         gwenKeyStore?.saveBackupApiKey(clean)
         _gwenBackupApiKey.value = gwenKeyStore?.getBackupApiKey().orEmpty()
-        _statusBanner.value = "ব্যাকআপ Gemini API Key এই ডিভাইসে সংরক্ষিত হয়েছে"
+        _statusBanner.value = "জেমিনি এপিআই কী এই ডিভাইসে সংরক্ষিত হয়েছে"
     }
 
     fun clearGwenBackupApiKey() {
         if (!_isAdmin.value) return
         gwenKeyStore?.clearBackupApiKey()
-        _gwenBackupApiKey.value = ""
-        _statusBanner.value = "ব্যাকআপ Gemini API Key মুছে ফেলা হয়েছে"
+        _gwenBackupApiKey.value = gwenKeyStore?.getBackupApiKey().orEmpty()
+        _statusBanner.value = if (_gwenBackupApiKey.value.isNotBlank()) {
+            "কাস্টম এপিআই কী মুছে ডিফল্ট কী সক্রিয় করা হয়েছে"
+        } else {
+            "এপিআই কী মুছে ফেলা হয়েছে"
+        }
     }
 
     fun updateDownlineTargets(targetUid: String, config: TargetConfig) {
@@ -5650,12 +5796,15 @@ class FocusViewModel(
     }
 
     fun markNotificationRead(id: String) {
+        if (id.isBlank()) return
         if (id.startsWith("gwen_")) {
             gwenStudentEngine?.recordNotificationReaction(currentUserId)
             behaviorCoachStore?.markRead(currentUserId, id)
             return
         }
-        if (id.startsWith("coach_")) {
+        val isLocal = BehaviorCoachStore.isLocalNotificationId(id) ||
+            behaviorCoachStore?.containsNotification(currentUserId, id) == true
+        if (isLocal) {
             behaviorCoachStore?.markRead(currentUserId, id)
             return
         }
@@ -5663,24 +5812,59 @@ class FocusViewModel(
     }
 
     fun markAllNotificationsRead() {
+        val localIds = behaviorCoachStore?.localNotificationIds(currentUserId).orEmpty()
         behaviorCoachStore?.markAllRead(currentUserId)
-        val remoteOnly = notifications.value.filterNot { it.id.startsWith("coach_") || it.id.startsWith("gwen_") }
-        viewModelScope.launch { opsRepo.markAllNotificationsRead(remoteOnly) }
+        val remoteOnly = notifications.value.filterNot {
+            BehaviorCoachStore.isLocalNotificationId(it.id) || it.id in localIds
+        }
+        viewModelScope.launch {
+            opsRepo.markAllNotificationsRead(remoteOnly)
+            if (remoteOnly.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    mirrorListToJsonCache(
+                        "notifications",
+                        remoteOnly.map { it.copy(isRead = true) },
+                        OfflineJsonCache::encodeNotifications
+                    )
+                }
+            } else {
+                withContext(Dispatchers.IO) {
+                    mirrorListToJsonCache("notifications", emptyList(), OfflineJsonCache::encodeNotifications)
+                }
+            }
+        }
     }
 
     fun deleteNotification(id: String) {
         if (id.isBlank()) return
-        if (id.startsWith("coach_") || id.startsWith("gwen_")) {
+        val localIds = behaviorCoachStore?.localNotificationIds(currentUserId).orEmpty()
+        if (BehaviorCoachStore.isLocalNotificationId(id) || id in localIds) {
             behaviorCoachStore?.deleteNotification(currentUserId, id)
             return
         }
-        viewModelScope.launch { opsRepo.deleteNotification(id) }
+        viewModelScope.launch {
+            opsRepo.deleteNotification(id)
+            val remainingRemote = notifications.value.filterNot {
+                it.id == id || BehaviorCoachStore.isLocalNotificationId(it.id) || it.id in localIds
+            }
+            withContext(Dispatchers.IO) {
+                mirrorListToJsonCache("notifications", remainingRemote, OfflineJsonCache::encodeNotifications)
+            }
+        }
     }
 
     fun deleteAllNotifications() {
+        val localIds = behaviorCoachStore?.localNotificationIds(currentUserId).orEmpty()
+        val remoteOnly = notifications.value.filterNot {
+            BehaviorCoachStore.isLocalNotificationId(it.id) || it.id in localIds
+        }
         behaviorCoachStore?.deleteAll(currentUserId)
-        val remoteOnly = notifications.value.filterNot { it.id.startsWith("coach_") || it.id.startsWith("gwen_") }
-        viewModelScope.launch { opsRepo.deleteAllNotifications(remoteOnly) }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                mirrorListToJsonCache("notifications", emptyList(), OfflineJsonCache::encodeNotifications)
+            }
+            opsRepo.deleteAllNotifications(remoteOnly)
+        }
     }
 
     fun buildYesterdayBriefReport(targetDateIso: String? = null): YesterdayBriefReport {

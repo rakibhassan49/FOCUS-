@@ -31,13 +31,24 @@ object GwenIqEvaluator {
     const val MAX_DROP_RATIO = 0.10
     const val MIN_DROP_FLOOR = 1.0
 
-    const val WEIGHT_DICTIONARY_DIVERSITY = 0.20
-    const val WEIGHT_WORK_EFFICIENCY = 0.20
-    const val WEIGHT_LEARNING_DELTA = 0.15
-    const val WEIGHT_INTENT_COMPREHENSION = 0.15
-    const val WEIGHT_LIMIT_FALLBACK = 0.10
-    const val WEIGHT_REGRESSION_PENALTY = 0.10
-    const val WEIGHT_STEP_SAVINGS = 0.10
+    /**
+     * ৮০/২০ ওয়েটেড সূত্র:
+     * - ৮০% গোয়েনের নিজের জ্ঞান, বোঝার ক্ষমতা ও নির্ভরযোগ্যতা:
+     *   1. ডিকশনারি/টেমপ্লেট বৈচিত্র্য ও গভীরতা: 0.25
+     *   2. নতুন শেখার ডেল্টা (একই ডেটায় ০): 0.20
+     *   3. ইন্টেন্ট/বানান-ভুল বোঝার হার (ফিডব্যাকভিত্তিক): 0.20
+     *   4. সীমা/ফলব্যাক ও রিগ্রেশন-স্বাস্থ্য (নির্ভরযোগ্যতা): 0.15 (7.5% fallback + 7.5% regressionHealth)
+     * - ২০% পরামর্শ মেনে চলার বাস্তব প্রভাব (কাঁচা সেলস/উপস্থিতি নয়):
+     *   5. পরামর্শ প্রতিক্রিয়া হার (`notifReactedCount / notifSentCount`): 0.20
+     */
+    const val WEIGHT_DICTIONARY_DIVERSITY = 0.25
+    const val WEIGHT_ADVICE_IMPACT = 0.20
+    const val WEIGHT_WORK_EFFICIENCY = WEIGHT_ADVICE_IMPACT // backward compatibility alias
+    const val WEIGHT_LEARNING_DELTA = 0.20
+    const val WEIGHT_INTENT_COMPREHENSION = 0.20
+    const val WEIGHT_LIMIT_FALLBACK = 0.075
+    const val WEIGHT_REGRESSION_PENALTY = 0.075
+    const val WEIGHT_STEP_SAVINGS = 0.0
 
     data class CapabilityBreakdown(
         val topicDiversityScore: Double,
@@ -173,22 +184,17 @@ object GwenIqEvaluator {
                 lexiconScore * 25.0
             ).coerceIn(0.0, 100.0)
 
-        // ২. কাজের দক্ষতা ও ধারাবাহিকতা (০..১০০) -> ওজন ০.২০
+        // ২. পরামর্শ মেনে চলার বাস্তব প্রভাব (০..১০০) -> ওজন ০.২০ (কাঁচা সেলস/উপস্থিতি থেকে সম্পূর্ণ আলাদা)
         val tracked = analytics.filter { GwenAvatarProgressionPolicy.hasRealAnalyticsData(it) }
-        val workEfficiency100 = if (tracked.isEmpty()) {
-            0.0
+        val totalSentAll = tracked.sumOf { it.notifSentCount }
+        val totalReactedAll = tracked.sumOf { it.notifReactedCount }
+        val adviceImpact100 = if (totalSentAll > 0L) {
+            (totalReactedAll * 100.0 / totalSentAll.toDouble()).coerceIn(0.0, 100.0)
         } else {
-            val metrics = GwenAvatarProgressionPolicy.computeReconciledTeamMetrics(tracked)
-            val totalSent = tracked.sumOf { it.notifSentCount }
-            val totalReacted = tracked.sumOf { it.notifReactedCount }
-            val reactionRate = if (totalSent > 0L) (totalReacted * 100.0 / totalSent).coerceIn(0.0, 100.0) else 0.0
-            (metrics.avgFollowUpPct * 0.35 +
-                metrics.avgAttendancePct * 0.25 +
-                metrics.avgReadingPct * 0.15 +
-                reactionRate * 0.25).coerceIn(0.0, 100.0)
+            0.0
         }
 
-        // ৩. নতুন শেখার ডেল্টা (০..১০০) -> ওজন ০.১৫
+        // ৩. নতুন শেখার ডেল্টা (০..১০০) -> ওজন ০.২০
         val uniqueNormalizedBodies = dedupTemplates
             .map { GwenDedupHasher.normalizeCanonical(it.body) }
             .distinct()
@@ -202,17 +208,17 @@ object GwenIqEvaluator {
         }
         val learningDelta100 = (noveltySignal * 100.0).coerceIn(0.0, 100.0)
 
-        // ৪. ইন্টেন্ট/বানান-ভুল বোঝার হার (০..১০০) -> ওজন ০.১৫
+        // ৪. ইন্টেন্ট/বানান-ভুল বোঝার হার (০..১০০) -> ওজন ০.২০ (গোয়েনের নিজস্ব নির্ভুলতা ও ফিডব্যাক)
         val rightFb = feedback.count { it.verdict.equals("CORRECT", ignoreCase = true) }
         val wrongFb = feedback.count { it.verdict.equals("WRONG", ignoreCase = true) }
         val totalFb = rightFb + wrongFb
         val intentScore100 = intentAccuracyPct?.coerceIn(0.0, 100.0) ?: when {
             totalFb > 0 -> (rightFb * 100.0 / totalFb)
-            tracked.isNotEmpty() -> workEfficiency100
+            dedupTemplates.isNotEmpty() -> (verifiedRatio * 100.0).coerceIn(0.0, 100.0)
             else -> 0.0
         }
 
-        // ৫. সীমা/ফলব্যাক গুণমান (০..১০০) -> ওজন ০.১০
+        // ৫. সীমা/ফলব্যাক গুণমান (০..১০০) -> ওজন ০.০৭৫
         val failedCount = recentRuns.count { it.status.equals("FAILED", ignoreCase = true) }
         val limitFallback100 = if (recentRuns.isEmpty()) {
             50.0
@@ -221,7 +227,7 @@ object GwenIqEvaluator {
                 .coerceIn(0.0, 100.0)
         }
 
-        // ৬. রিগ্রেশন পেনাল্টি (০..১০০ পেনাল্টি; স্কোরে ১০০ - পেনাল্টি) -> ওজন ০.১০
+        // ৬. রিগ্রেশন পেনাল্টি (০..১০০ পেনাল্টি; স্কোরে ১০০ - পেনাল্টি) -> ওজন ০.০৭৫
         val regressionPenalty100 = if (wrongFb == 0) {
             0.0
         } else {
@@ -229,7 +235,7 @@ object GwenIqEvaluator {
         }
         val regressionHealth100 = (100.0 - regressionPenalty100).coerceIn(0.0, 100.0)
 
-        // ৭. ধাপ/ক্লিক সাশ্রয় (০..১০০) -> ওজন ০.১০
+        // ৭. ধাপ/ক্লিক সাশ্রয় (তথ্যের জন্য সংরক্ষিত; ৮০/২০ সূত্রে সরাসরি ওজন ০)
         val stepSaving100 = stepSavingPct?.coerceIn(0.0, 100.0) ?: run {
             if (dedupTemplates.isEmpty()) 0.0
             else (dedupTemplates.count { it.targetRoute.isNotBlank() } * 100.0 / dedupTemplates.size)
@@ -237,13 +243,14 @@ object GwenIqEvaluator {
 
         val weightedScore = (
             diversityScore100 * WEIGHT_DICTIONARY_DIVERSITY +
-                workEfficiency100 * WEIGHT_WORK_EFFICIENCY +
                 learningDelta100 * WEIGHT_LEARNING_DELTA +
                 intentScore100 * WEIGHT_INTENT_COMPREHENSION +
                 limitFallback100 * WEIGHT_LIMIT_FALLBACK +
                 regressionHealth100 * WEIGHT_REGRESSION_PENALTY +
-                stepSaving100 * WEIGHT_STEP_SAVINGS
+                adviceImpact100 * WEIGHT_ADVICE_IMPACT
             ).coerceIn(0.0, 100.0)
+
+        val workEfficiency100 = adviceImpact100
 
         // নির্ধারিত সূত্র: RawIQ = round(clamp(weightedScore * 1.6, 1.0, 160.0))
         val rawIq = (weightedScore * 1.6).coerceIn(MIN_IQ, MAX_IQ).roundToInt().toDouble()

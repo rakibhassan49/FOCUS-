@@ -899,17 +899,32 @@ fun NotificationDetailDialog(
 ) {
     val isMonthClosingNotif =
         notification.targetRoute == com.example.domain.behavior.UserBehaviorCoach.ROUTE_ADMIN_MONTH_CLOSING
-    val actionLabel = when (notification.targetRoute) {
-        "yesterday_report" -> "সংক্ষিপ্ত রিপোর্ট দেখুন"
-        "school_tip" -> "টিপস পড়ুন"
-        "app_update" -> "এখনই আপডেট করুন"
-        "meeting" -> "মিটিং বিবরণ দেখুন"
-        "messages" -> "মেসেজ খুলুন"
-        "add_prospect" -> "প্রসপেক্ট পেজে যান"
-        "dashboard" -> "ড্যাশবোর্ড দেখুন"
-        "profile" -> "প্রোফাইল খুলুন"
-        "challenge" -> "চ্যালেঞ্জ দেখুন"
-        com.example.domain.behavior.UserBehaviorCoach.ROUTE_ADMIN_MONTH_CLOSING -> "তারিখ পরিবর্তন"
+    val cleanRoute = notification.targetRoute.trim()
+    val actionLabel = when {
+        cleanRoute == "yesterday_report" -> "সংক্ষিপ্ত রিপোর্ট দেখুন"
+        cleanRoute == "school_tip" -> "টিপস পড়ুন"
+        cleanRoute == "app_update" -> "এখনই আপডেট করুন"
+        cleanRoute == "meeting" -> "মিটিং বিবরণ দেখুন"
+        cleanRoute == "messages" -> "মেসেজ খুলুন"
+        cleanRoute == "add_prospect" -> "প্রসপেক্ট যুক্ত করুন"
+        cleanRoute == "prospect_detail" || cleanRoute.startsWith("prospect_detail/") -> "প্রসপেক্ট বিস্তারিত দেখুন"
+        cleanRoute == "prospect_edit" || cleanRoute.startsWith("prospect_edit/") -> "প্রসপেক্ট এডিট করুন"
+        cleanRoute == "prospect_analysis" || cleanRoute.startsWith("prospect_analysis/") -> "বিশ্লেষণ দেখুন"
+        cleanRoute == "prospects" || cleanRoute == "prospect_list" -> "প্রসপেক্ট তালিকা দেখুন"
+        cleanRoute == "dashboard" || cleanRoute == "personal_dashboard" -> "ড্যাশবোর্ড দেখুন"
+        cleanRoute == "profile" -> "প্রোফাইল খুলুন"
+        cleanRoute == "profile_settings" -> "সেটিংস খুলুন"
+        cleanRoute == "challenge" -> "চ্যালেঞ্জ দেখুন"
+        cleanRoute == "team" -> "টিম পেজ দেখুন"
+        cleanRoute == "school" -> "স্কুল পেজ খুলুন"
+        cleanRoute == "bima_manual" -> "বীমা ম্যানুয়াল খুলুন"
+        cleanRoute == "news" -> "সংবাদ দেখুন"
+        cleanRoute == "inventory" -> "ইনভেন্টরি দেখুন"
+        cleanRoute == "calculator" -> "ক্যালকুলেটর খুলুন"
+        cleanRoute == "policy_search" -> "পলিসি খুঁজুন"
+        cleanRoute == "admin" -> "অ্যাডমিন প্যানেল খুলুন"
+        cleanRoute == "admin_gwen" -> "গোয়েন প্যানেল খুলুন"
+        cleanRoute == com.example.domain.behavior.UserBehaviorCoach.ROUTE_ADMIN_MONTH_CLOSING -> "তারিখ পরিবর্তন"
         else -> "বিস্তারিত পেজে যান"
     }
     val timeLabel = remember(notification.createdAt) {

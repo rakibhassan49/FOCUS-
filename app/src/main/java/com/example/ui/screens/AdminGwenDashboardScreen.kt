@@ -243,7 +243,8 @@ fun AdminGwenDashboardScreen(
     hologramConfig: com.example.data.repository.GwenCentralBrainRepository.HologramConfig =
         com.example.data.repository.GwenCentralBrainRepository.HologramConfig(),
     onSaveHologramConfig: (com.example.data.repository.GwenCentralBrainRepository.HologramConfig) -> Unit = {},
-    onPreviewHologramConfig: (com.example.data.repository.GwenCentralBrainRepository.HologramConfig?) -> Unit = {}
+    onPreviewHologramConfig: (com.example.data.repository.GwenCentralBrainRepository.HologramConfig?) -> Unit = {},
+    isUsingDefaultApiKey: Boolean = false
 ) {
     var activeSection by remember { mutableStateOf(AdminGwenSection.GRID) }
     var selectedFeedbackUser by remember { mutableStateOf<GwenUserAnalytics?>(null) }
@@ -311,20 +312,20 @@ fun AdminGwenDashboardScreen(
 
     val topTitle = when (activeSection) {
         AdminGwenSection.GRID -> "গোয়েন ড্যাশবোর্ড"
-        AdminGwenSection.TOTAL_USERS_DATA -> "মোট ইউজার ও সংগৃহীত ডেটা"
-        AdminGwenSection.TRAINING_RULES -> "ট্রেনিং ডেটা"
+        AdminGwenSection.TOTAL_USERS_DATA -> "মোট ব্যবহারকারী ও সংগৃহীত তথ্য"
+        AdminGwenSection.TRAINING_RULES -> "প্রশিক্ষণ তথ্য"
         AdminGwenSection.TEMPLATES_LIST -> "টেমপ্লেট"
-        AdminGwenSection.DIALOGUES_MANAGER -> selectedDialogueCategory?.titleBn ?: "সংলাপ / ডায়ালগ"
+        AdminGwenSection.DIALOGUES_MANAGER -> selectedDialogueCategory?.titleBn ?: "সংলাপ সমূহ"
         AdminGwenSection.TEMPLATE_EDITOR -> "টেমপ্লেট সম্পাদনা"
-        AdminGwenSection.IQ_GROWTH -> "IQ"
-        AdminGwenSection.VERIFICATION_QUEUE -> "এডমিন ভেরিফিকেশন"
+        AdminGwenSection.IQ_GROWTH -> "বুদ্ধিমত্তা (আইকিউ)"
+        AdminGwenSection.VERIFICATION_QUEUE -> "অ্যাডমিন অনুমোদন তালিকা"
         AdminGwenSection.SUCCESS_RATE -> "সফলতার হার"
-        AdminGwenSection.USERS_1M_PLUS -> "১+ মাস বয়সী ইউজার"
+        AdminGwenSection.USERS_1M_PLUS -> "১+ মাস বয়সী ব্যবহারকারী"
         AdminGwenSection.DAILY_AUDIT_HISTORY -> "গোয়েন এবং জেমিনির ইতিহাস"
-        AdminGwenSection.AUDIT_DETAIL -> "অডিট লগের বিস্তারিত"
-        AdminGwenSection.USER_LOGS_FEEDBACK -> selectedFeedbackUser?.userName ?: "ব্যবহারকারী ও ফিডব্যাক"
-        AdminGwenSection.GEMINI_ADMIN_CHAT -> "জেমিনি (লোকাল API)"
-        AdminGwenSection.SETTINGS_BACKUP_KEY -> "সেটিং"
+        AdminGwenSection.AUDIT_DETAIL -> "ইতিহাসের বিস্তারিত"
+        AdminGwenSection.USER_LOGS_FEEDBACK -> selectedFeedbackUser?.userName ?: "ব্যবহারকারী ও মতামত"
+        AdminGwenSection.GEMINI_ADMIN_CHAT -> "জেমিনি (সরাসরি চ্যাট)"
+        AdminGwenSection.SETTINGS_BACKUP_KEY -> "সেটিংস"
         AdminGwenSection.GEMINI_FILES -> "যৌথ ফাইল"
     }
 
@@ -539,6 +540,7 @@ fun AdminGwenDashboardScreen(
 
                 AdminGwenSection.TEMPLATES_LIST -> {
                     var selectedFilter by remember { mutableStateOf("ALL") } // ALL, PENDING, APPROVED
+                    var selectedTriggerCategory by remember { mutableStateOf("ALL") }
                     val dedupTemplates = remember(templates) {
                         com.example.domain.gwen.GwenLexiconAndFileStore.deduplicateTemplates(templates)
                             .sortedWith(
@@ -549,11 +551,29 @@ fun AdminGwenDashboardScreen(
                     }
                     val approvedCount = remember(dedupTemplates) { dedupTemplates.count { it.isVerified } }
                     val pendingCount = remember(dedupTemplates) { dedupTemplates.count { !it.isVerified } }
-                    val filteredTemplates = remember(dedupTemplates, selectedFilter) {
-                        when (selectedFilter) {
-                            "PENDING" -> dedupTemplates.filter { !it.isVerified }
-                            "APPROVED" -> dedupTemplates.filter { it.isVerified }
-                            else -> dedupTemplates
+                    val categoryTabs = remember {
+                        listOf(
+                            "ALL" to "সব বিভাগ",
+                            "FOLLOWUP_DUE" to "ফলোআপ",
+                            "CHECKIN_PUSH" to "চেক-ইন",
+                            "PROSPECT_GAP" to "প্রস্পেক্ট",
+                            "READING_REMINDER" to "বই পড়া",
+                            "CELEBRATION" to "অভিনন্দন",
+                            "DAILY_NUDGE" to "দৈনিক প্রেরণা",
+                            "EASTER" to "বিশেষ সংলাপ"
+                        )
+                    }
+                    val filteredTemplates = remember(dedupTemplates, selectedFilter, selectedTriggerCategory) {
+                        dedupTemplates.filter { tpl ->
+                            val statusOk = when (selectedFilter) {
+                                "PENDING" -> !tpl.isVerified
+                                "APPROVED" -> tpl.isVerified
+                                else -> true
+                            }
+                            val catOk = selectedTriggerCategory == "ALL" ||
+                                tpl.triggerType.equals(selectedTriggerCategory, ignoreCase = true) ||
+                                (selectedTriggerCategory == "EASTER" && tpl.kind.equals("EASTER_EGG", ignoreCase = true))
+                            statusOk && catOk
                         }
                     }
                     LazyColumn(
@@ -570,20 +590,44 @@ fun AdminGwenDashboardScreen(
                                     selected = selectedFilter == "ALL",
                                     onClick = { selectedFilter = "ALL" },
                                     label = { Text("সবগুলো (${BangladeshTime.toBengaliDigits(dedupTemplates.size.toString())})") },
-                                    modifier = Modifier.testTag("tpl_filter_all")
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("tpl_filter_all")
                                 )
                                 FilterChip(
                                     selected = selectedFilter == "PENDING",
                                     onClick = { selectedFilter = "PENDING" },
-                                    label = { Text("অনুমোদন করা হয়নি (${BangladeshTime.toBengaliDigits(pendingCount.toString())})") },
-                                    modifier = Modifier.testTag("tpl_filter_pending")
+                                    label = { Text("অনুমোদন বাকি (${BangladeshTime.toBengaliDigits(pendingCount.toString())})") },
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("tpl_filter_pending")
                                 )
                                 FilterChip(
                                     selected = selectedFilter == "APPROVED",
                                     onClick = { selectedFilter = "APPROVED" },
                                     label = { Text("অনুমোদিত (${BangladeshTime.toBengaliDigits(approvedCount.toString())})") },
-                                    modifier = Modifier.testTag("tpl_filter_approved")
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("tpl_filter_approved")
                                 )
+                            }
+                        }
+                        item {
+                            Text("বিভাগ অনুযায়ী সাজানো:", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                categoryTabs.forEach { (key, label) ->
+                                    val cnt = if (key == "ALL") dedupTemplates.size else dedupTemplates.count {
+                                        it.triggerType.equals(key, ignoreCase = true) ||
+                                            (key == "EASTER" && it.kind.equals("EASTER_EGG", ignoreCase = true))
+                                    }
+                                    FilterChip(
+                                        selected = selectedTriggerCategory == key,
+                                        onClick = { selectedTriggerCategory = key },
+                                        label = {
+                                            Text("$label (${BangladeshTime.toBengaliDigits(cnt.toString())})", style = MaterialTheme.typography.labelSmall)
+                                        },
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    )
+                                }
                             }
                         }
                         item {
@@ -591,13 +635,15 @@ fun AdminGwenDashboardScreen(
                                 onClick = {
                                     editingTemplate = GwenTemplate(
                                         id = "",
-                                        kind = "NOTIFICATION",
-                                        triggerType = "DAILY_NUDGE",
+                                        kind = if (selectedTriggerCategory == "EASTER") "EASTER_EGG" else "NOTIFICATION",
+                                        triggerType = if (selectedTriggerCategory == "ALL") "DAILY_NUDGE" else selectedTriggerCategory,
                                         targetGender = "ALL",
                                         minLevel = 1L,
                                         maxLevel = 4L,
-                                        timeSlotBdt = "09:00",
+                                        timeSlotBdt = "ANY",
                                         targetRoute = "home",
+                                        mood = "ENCOURAGING",
+                                        reasonBn = "",
                                         isActive = true,
                                         isVerified = false
                                     )
@@ -619,7 +665,7 @@ fun AdminGwenDashboardScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text(
-                                        text = "এই ফিল্টারে কোনো টেমপ্লেট নেই।",
+                                        text = "এই বিভাগে এখনো কোনো টেমপ্লেট নেই।",
                                         style = MaterialTheme.typography.bodySmall,
                                         modifier = Modifier.padding(14.dp)
                                     )
@@ -629,7 +675,7 @@ fun AdminGwenDashboardScreen(
                             items(filteredTemplates, key = { it.docId.ifBlank { it.id } }) { tpl ->
                                 val tplId = tpl.id.ifBlank { tpl.docId }
                                 val statusColor = if (tpl.isVerified) FocusIncomeGreen else FocusOrange
-                                val statusText = if (tpl.isVerified) "অনুমোদিত" else "অনুমোদন করা হয়নি"
+                                val statusText = if (tpl.isVerified) "অনুমোদিত" else "অনুমোদন বাকি"
                                 Card(
                                     shape = RoundedCornerShape(14.dp),
                                     border = BorderStroke(0.7.dp, statusColor.copy(alpha = 0.35f)),
@@ -640,17 +686,47 @@ fun AdminGwenDashboardScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Surface(shape = RoundedCornerShape(50), color = statusColor.copy(alpha = 0.14f)) {
-                                                Text(
-                                                    text = statusText,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = statusColor,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                                )
+                                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Surface(shape = RoundedCornerShape(50), color = statusColor.copy(alpha = 0.14f)) {
+                                                    Text(
+                                                        text = statusText,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = statusColor,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                                Surface(shape = RoundedCornerShape(50), color = FocusIndigo.copy(alpha = 0.12f)) {
+                                                    Text(
+                                                        text = gwenSituationLabelBn(tpl.triggerType),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = FocusIndigo,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                                Surface(shape = RoundedCornerShape(50), color = FocusPurple.copy(alpha = 0.12f)) {
+                                                    Text(
+                                                        text = gwenMoodLabelBn(tpl.mood),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = FocusPurple,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                                    )
+                                                }
                                             }
                                             Text(tpl.title, fontWeight = FontWeight.Bold)
                                             Text(tpl.body, style = MaterialTheme.typography.bodySmall)
+                                            Text(
+                                                text = "ধরণ: ${gwenKindLabelBn(tpl.kind)} • সময়: ${gwenTimeSlotLabelBn(tpl.timeSlotBdt)} • পেজ: ${gwenRouteLabelBn(tpl.targetRoute)}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            if (tpl.reasonBn.isNotBlank()) {
+                                                Text(
+                                                    text = "কারণ: ${tpl.reasonBn}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = FocusCyan
+                                                )
+                                            }
                                         }
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                             IconButton(
@@ -690,13 +766,14 @@ fun AdminGwenDashboardScreen(
                     var dlgMoodInput by remember { mutableStateOf("NORMAL") }
                     var dlgSituationsInput by remember { mutableStateOf(setOf("GENERAL")) }
                     var dlgTargetRouteInput by remember { mutableStateOf("") }
+                    var dlgTimeSlotInput by remember { mutableStateOf("ANY") }
+                    var dlgReasonInput by remember { mutableStateOf("") }
                     var dlgReusableInput by remember { mutableStateOf(true) }
                     var dlgKindInput by remember { mutableStateOf("SITUATIONAL") }
                     var showDlgEditor by remember { mutableStateOf(false) }
 
                     val currentCategory = selectedDialogueCategory
                     if (currentCategory == null) {
-                        // ২×২ ক্যাটাগরি গ্রিড (সর্বোচ্চ সহজ নেভিগেশন)
                         val categoryRows = remember {
                             DialogueCategory.entries.chunked(2)
                         }
@@ -714,6 +791,8 @@ fun AdminGwenDashboardScreen(
                                     dlgMoodInput = "NORMAL"
                                     dlgSituationsInput = setOf("GENERAL")
                                     dlgTargetRouteInput = ""
+                                    dlgTimeSlotInput = "ANY"
+                                    dlgReasonInput = ""
                                     dlgReusableInput = false
                                     dlgKindInput = "SITUATIONAL"
                                     showDlgEditor = true
@@ -771,7 +850,7 @@ fun AdminGwenDashboardScreen(
                                         color = currentCategory.tint
                                     )
                                     TextButton(onClick = { selectedDialogueCategory = null }) {
-                                        Text("সব ক্যাটাগরি", fontWeight = FontWeight.Bold)
+                                        Text("সব বিভাগ", fontWeight = FontWeight.Bold)
                                     }
                                 }
                             }
@@ -783,6 +862,8 @@ fun AdminGwenDashboardScreen(
                                         dlgMoodInput = currentCategory.defaultMood
                                         dlgSituationsInput = setOf(currentCategory.defaultSituation)
                                         dlgTargetRouteInput = ""
+                                        dlgTimeSlotInput = "ANY"
+                                        dlgReasonInput = ""
                                         dlgReusableInput = false
                                         dlgKindInput = if (currentCategory == DialogueCategory.TAP) "TAP" else "SITUATIONAL"
                                         showDlgEditor = true
@@ -792,14 +873,14 @@ fun AdminGwenDashboardScreen(
                                 ) {
                                     Icon(Icons.Filled.Add, contentDescription = null, tint = Color.White)
                                     Spacer(Modifier.width(6.dp))
-                                    Text("এই ক্যাটাগরিতে নতুন সংলাপ", color = Color.White, fontWeight = FontWeight.Bold)
+                                    Text("এই বিভাগে নতুন সংলাপ", color = Color.White, fontWeight = FontWeight.Bold)
                                 }
                             }
                             items(catDialogues, key = { it.uniqueKey }) { item ->
                                 val sourceLabel = when (item.source) {
                                     DialogueSource.CLOUD -> "ক্লাউড"
-                                    DialogueSource.LOCAL_BRAIN -> "লোকাল ব্রেইন"
-                                    DialogueSource.TAP_PHRASE -> "ট্যাপ ফ্রেজ"
+                                    DialogueSource.LOCAL_BRAIN -> "স্থানীয় সংরক্ষণাগার"
+                                    DialogueSource.TAP_PHRASE -> "ট্যাপ বাক্য"
                                 }
                                 Card(
                                     shape = RoundedCornerShape(14.dp),
@@ -811,23 +892,29 @@ fun AdminGwenDashboardScreen(
                                     ) {
                                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                             Text(
-                                                text = "${item.mood} • $sourceLabel",
+                                                text = "${gwenMoodLabelBn(item.mood)} • ${gwenKindLabelBn(item.kind)} • $sourceLabel",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = FocusPurple,
                                                 fontWeight = FontWeight.Bold
                                             )
                                             if (item.situations.isNotEmpty()) {
                                                 Text(
-                                                    text = "সিচুয়েশন: ${item.situations.joinToString(", ")}",
+                                                    text = "পরিস্থিতি: ${item.situations.joinToString(", ") { gwenSituationLabelBn(it) }}",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = FocusIndigo
                                                 )
                                             }
-                                            if (item.targetRoute.isNotBlank()) {
+                                            Text(
+                                                text = "সময়: ${gwenTimeSlotLabelBn(item.timeSlotBdt)}" +
+                                                    if (item.targetRoute.isNotBlank()) " • পেজ: ${gwenRouteLabelBn(item.targetRoute)}" else "",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            if (item.reasonBn.isNotBlank()) {
                                                 Text(
-                                                    text = "রুট: ${item.targetRoute}",
+                                                    text = "কারণ: ${item.reasonBn}",
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    color = FocusCyan
                                                 )
                                             }
                                             Text(item.text, style = MaterialTheme.typography.bodyMedium)
@@ -838,6 +925,8 @@ fun AdminGwenDashboardScreen(
                                             dlgMoodInput = item.mood.uppercase().ifBlank { "NORMAL" }
                                             dlgSituationsInput = item.situations.ifEmpty { listOf("GENERAL") }.toSet()
                                             dlgTargetRouteInput = item.targetRoute
+                                            dlgTimeSlotInput = item.timeSlotBdt.ifBlank { "ANY" }
+                                            dlgReasonInput = item.reasonBn
                                             dlgReusableInput = item.reusable
                                             dlgKindInput = item.kind
                                             showDlgEditor = true
@@ -858,7 +947,7 @@ fun AdminGwenDashboardScreen(
                             }
                             if (catDialogues.isEmpty()) {
                                 item {
-                                    BoxEmptyMessage("এই ক্যাটাগরিতে কোনো সংলাপ পাওয়া যায়নি।")
+                                    BoxEmptyMessage("এই বিভাগে এখনো কোনো সংলাপ নেই।")
                                 }
                             }
                         }
@@ -870,18 +959,25 @@ fun AdminGwenDashboardScreen(
                                 "GENERAL", "TAP_CURIOUS", "TAP_PLAYFUL", "TAP_ANNOYED", "TAP_SULKY",
                                 "RETURN_AFTER_IDLE", "DRAG_DROP", "AUTO_DODGE",
                                 "FOLLOWUP_DUE", "FOLLOWUP_DONE", "MORNING_NO_CHECKIN",
-                                "LONG_SILENCE", "TASK_COMPLETED"
+                                "CHECKIN_PUSH", "PROSPECT_GAP", "READING_REMINDER",
+                                "CELEBRATION", "LONG_SILENCE", "TASK_COMPLETED"
                             )
                         }
                         val allMoods = remember {
                             listOf("NORMAL", "HAPPY", "PROUD", "ENCOURAGING", "PLAYFUL", "CURIOUS", "SERIOUS", "ANNOYED", "SULKY", "THINKING")
                         }
-                        val needsRoute = dlgSituationsInput.any {
-                            it in setOf("FOLLOWUP_DUE", "FOLLOWUP_DONE", "MORNING_NO_CHECKIN", "TASK_COMPLETED", "LONG_SILENCE")
+                        val allTimeSlots = remember {
+                            listOf("ANY", "MORNING", "AFTERNOON", "EVENING", "NIGHT")
+                        }
+                        val allRoutes = remember {
+                            listOf("home", "prospects", "add_prospect", "school", "challenge", "team", "personal_dashboard", "profile")
+                        }
+                        val allKinds = remember {
+                            listOf("SITUATIONAL", "TAP", "NOTIFICATION", "EASTER_EGG")
                         }
                         val needsMinutes = "RETURN_AFTER_IDLE" in dlgSituationsInput
                         val needsFollowUpVars = dlgSituationsInput.any {
-                            it in setOf("FOLLOWUP_DUE", "FOLLOWUP_DONE", "MORNING_NO_CHECKIN")
+                            it in setOf("FOLLOWUP_DUE", "FOLLOWUP_DONE", "MORNING_NO_CHECKIN", "CHECKIN_PUSH", "PROSPECT_GAP")
                         }
                         AlertDialog(
                             onDismissRequest = { showDlgEditor = false },
@@ -894,24 +990,24 @@ fun AdminGwenDashboardScreen(
                                     FocusOutlinedTextField(
                                         value = dlgTextInput,
                                         onValueChange = { dlgTextInput = it },
-                                        label = { Text("গোয়েন যা বলবে (সংলাপ)") },
+                                        label = { Text("গোয়েন যা বলবে (মূল সংলাপ)") },
                                         minLines = 2,
                                         maxLines = 5,
                                         modifier = Modifier.fillMaxWidth().testTag("dialogue_text_input")
                                     )
-                                    // ডাইনামিক প্লেসহোল্ডার সহায়ক চিপ
+                                    Text("পরিবর্তনশীল তথ্য যোগ করুন:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         FilterChip(
                                             selected = false,
                                             onClick = { dlgTextInput = "$dlgTextInput {name}".trimStart() },
-                                            label = { Text("+ {name}", style = MaterialTheme.typography.labelSmall) },
+                                            label = { Text("+ নাম", style = MaterialTheme.typography.labelSmall) },
                                             modifier = Modifier.heightIn(min = 48.dp)
                                         )
                                         if (needsMinutes) {
                                             FilterChip(
                                                 selected = false,
                                                 onClick = { dlgTextInput = "$dlgTextInput {minutes}".trimStart() },
-                                                label = { Text("+ {minutes}", style = MaterialTheme.typography.labelSmall) },
+                                                label = { Text("+ মিনিট", style = MaterialTheme.typography.labelSmall) },
                                                 modifier = Modifier.heightIn(min = 48.dp)
                                             )
                                         }
@@ -919,29 +1015,40 @@ fun AdminGwenDashboardScreen(
                                             FilterChip(
                                                 selected = false,
                                                 onClick = { dlgTextInput = "$dlgTextInput {due}".trimStart() },
-                                                label = { Text("+ {due}", style = MaterialTheme.typography.labelSmall) },
+                                                label = { Text("+ বাকি ফলোআপ", style = MaterialTheme.typography.labelSmall) },
                                                 modifier = Modifier.heightIn(min = 48.dp)
                                             )
                                             FilterChip(
                                                 selected = false,
                                                 onClick = { dlgTextInput = "$dlgTextInput {added}".trimStart() },
-                                                label = { Text("+ {added}", style = MaterialTheme.typography.labelSmall) },
+                                                label = { Text("+ নতুন প্রস্পেক্ট", style = MaterialTheme.typography.labelSmall) },
                                                 modifier = Modifier.heightIn(min = 48.dp)
                                             )
                                         }
                                     }
-                                    Text("মুড নির্বাচন করুন:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                    Text("ধরণ:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        allKinds.forEach { k ->
+                                            FilterChip(
+                                                selected = dlgKindInput.equals(k, ignoreCase = true),
+                                                onClick = { dlgKindInput = k },
+                                                label = { Text(gwenKindLabelBn(k), style = MaterialTheme.typography.labelSmall) },
+                                                modifier = Modifier.heightIn(min = 48.dp)
+                                            )
+                                        }
+                                    }
+                                    Text("মুড / ভাব নির্বাচন করুন:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         allMoods.forEach { m ->
                                             FilterChip(
                                                 selected = dlgMoodInput.equals(m, ignoreCase = true),
                                                 onClick = { dlgMoodInput = m },
-                                                label = { Text(m, style = MaterialTheme.typography.labelSmall) },
+                                                label = { Text(gwenMoodLabelBn(m), style = MaterialTheme.typography.labelSmall) },
                                                 modifier = Modifier.heightIn(min = 48.dp)
                                             )
                                         }
                                     }
-                                    Text("সিচুয়েশন (একাধিক নির্বাচন করা যাবে):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                    Text("পরিস্থিতি (একাধিক নির্বাচন করা যাবে):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         allSituations.forEach { sit ->
                                             val isSelected = sit in dlgSituationsInput
@@ -954,36 +1061,53 @@ fun AdminGwenDashboardScreen(
                                                         (dlgSituationsInput - "GENERAL") + sit
                                                     }
                                                 },
-                                                label = { Text(sit, style = MaterialTheme.typography.labelSmall) },
+                                                label = { Text(gwenSituationLabelBn(sit), style = MaterialTheme.typography.labelSmall) },
                                                 modifier = Modifier.heightIn(min = 48.dp)
                                             )
                                         }
                                     }
-                                    if (needsRoute) {
-                                        FocusOutlinedTextField(
-                                            value = dlgTargetRouteInput,
-                                            onValueChange = { dlgTargetRouteInput = it },
-                                            label = { Text("লিংক রুট (ঐচ্ছিক, যেমন: home, prospects, add_prospect)") },
-                                            singleLine = true,
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            listOf("home", "prospects", "add_prospect", "school", "challenge").forEach { rt ->
-                                                FilterChip(
-                                                    selected = dlgTargetRouteInput.equals(rt, ignoreCase = true),
-                                                    onClick = { dlgTargetRouteInput = rt },
-                                                    label = { Text(rt, style = MaterialTheme.typography.labelSmall) },
-                                                    modifier = Modifier.heightIn(min = 48.dp)
-                                                )
-                                            }
+                                    Text("সময় (বাংলাদেশ সময়):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        allTimeSlots.forEach { ts ->
+                                            FilterChip(
+                                                selected = dlgTimeSlotInput.equals(ts, ignoreCase = true),
+                                                onClick = { dlgTimeSlotInput = ts },
+                                                label = { Text(gwenTimeSlotLabelBn(ts), style = MaterialTheme.typography.labelSmall) },
+                                                modifier = Modifier.heightIn(min = 48.dp)
+                                            )
                                         }
                                     }
+                                    Text("গন্তব্য পেজ (ঐচ্ছিক):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        FilterChip(
+                                            selected = dlgTargetRouteInput.isBlank(),
+                                            onClick = { dlgTargetRouteInput = "" },
+                                            label = { Text("কোনো পেজ নয়", style = MaterialTheme.typography.labelSmall) },
+                                            modifier = Modifier.heightIn(min = 48.dp)
+                                        )
+                                        allRoutes.forEach { rt ->
+                                            FilterChip(
+                                                selected = dlgTargetRouteInput.equals(rt, ignoreCase = true),
+                                                onClick = { dlgTargetRouteInput = rt },
+                                                label = { Text(gwenRouteLabelBn(rt), style = MaterialTheme.typography.labelSmall) },
+                                                modifier = Modifier.heightIn(min = 48.dp)
+                                            )
+                                        }
+                                    }
+                                    FocusOutlinedTextField(
+                                        value = dlgReasonInput,
+                                        onValueChange = { dlgReasonInput = it },
+                                        label = { Text("কারণ / কখন দেখাবে (নোট)") },
+                                        minLines = 1,
+                                        maxLines = 3,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Text("পুনরায় ব্যবহারযোগ্য (Reusable)", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                                        Text("পুনরায় ব্যবহারযোগ্য", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                                         Switch(checked = dlgReusableInput, onCheckedChange = { dlgReusableInput = it })
                                     }
                                 }
@@ -995,7 +1119,9 @@ fun AdminGwenDashboardScreen(
                                         if (cleanText.isNotBlank()) {
                                             val sits = dlgSituationsInput.toList().ifEmpty { listOf("GENERAL") }
                                             val target = editingItem
-                                            val kind = if (sits.any { it.startsWith("TAP_") }) "TAP" else "SITUATIONAL"
+                                            val kind = dlgKindInput.ifBlank {
+                                                if (sits.any { it.startsWith("TAP_") }) "TAP" else "SITUATIONAL"
+                                            }
                                             when (target?.source) {
                                                 DialogueSource.LOCAL_BRAIN -> {
                                                     onSaveLocalBrainDialogue(
@@ -1006,7 +1132,9 @@ fun AdminGwenDashboardScreen(
                                                             situation = sits.first(),
                                                             allowedSituations = sits,
                                                             reusable = dlgReusableInput,
-                                                            targetRoute = dlgTargetRouteInput.trim()
+                                                            targetRoute = dlgTargetRouteInput.trim(),
+                                                            timeSlotBdt = dlgTimeSlotInput.ifBlank { "ANY" },
+                                                            reasonBn = dlgReasonInput.trim()
                                                         )
                                                     )
                                                 }
@@ -1021,7 +1149,9 @@ fun AdminGwenDashboardScreen(
                                                             targetRoute = dlgTargetRouteInput.trim(),
                                                             kind = kind,
                                                             status = "approved",
-                                                            createdBy = "ADMIN"
+                                                            createdBy = "ADMIN",
+                                                            timeSlotBdt = dlgTimeSlotInput.ifBlank { "ANY" },
+                                                            reasonBn = dlgReasonInput.trim()
                                                         )
                                                     )
                                                     if (target?.source == DialogueSource.TAP_PHRASE) {
@@ -1053,8 +1183,10 @@ fun AdminGwenDashboardScreen(
                         var kind by remember(tplKey) { mutableStateOf(tpl.kind.ifBlank { "NOTIFICATION" }) }
                         var targetGender by remember(tplKey) { mutableStateOf(tpl.targetGender.ifBlank { "ALL" }) }
                         var triggerType by remember(tplKey) { mutableStateOf(tpl.triggerType.ifBlank { "DAILY_NUDGE" }) }
-                        var timeSlotBdt by remember(tplKey) { mutableStateOf(tpl.timeSlotBdt.ifBlank { "09:00" }) }
+                        var mood by remember(tplKey) { mutableStateOf(tpl.mood.ifBlank { "NORMAL" }) }
+                        var timeSlotBdt by remember(tplKey) { mutableStateOf(tpl.timeSlotBdt.ifBlank { "ANY" }) }
                         var targetRoute by remember(tplKey) { mutableStateOf(tpl.targetRoute.ifBlank { "home" }) }
+                        var reasonBn by remember(tplKey) { mutableStateOf(tpl.reasonBn) }
                         var minLevel by remember(tplKey) { mutableIntStateOf(tpl.minLevel.toInt().coerceIn(1, 4)) }
                         var maxLevel by remember(tplKey) { mutableIntStateOf(tpl.maxLevel.toInt().coerceIn(minLevel, 4)) }
                         var isActive by remember(tplKey) { mutableStateOf(tpl.isActive) }
@@ -1062,23 +1194,36 @@ fun AdminGwenDashboardScreen(
                         var showDeleteConfirm by remember(tplKey) { mutableStateOf(false) }
 
                         val existingId = tpl.id.ifBlank { tpl.docId }
+                        val allTriggers = remember {
+                            listOf("FOLLOWUP_DUE", "FOLLOWUP_DONE", "CHECKIN_PUSH", "MORNING_NO_CHECKIN", "PROSPECT_GAP", "READING_REMINDER", "CELEBRATION", "DAILY_NUDGE", "LONG_SILENCE", "EASTER")
+                        }
+                        val allMoods = remember {
+                            listOf("NORMAL", "HAPPY", "PROUD", "ENCOURAGING", "PLAYFUL", "CURIOUS", "SERIOUS", "ANNOYED", "SULKY", "THINKING")
+                        }
+                        val allTimeSlots = remember {
+                            listOf("ANY", "MORNING", "AFTERNOON", "EVENING", "NIGHT")
+                        }
+                        val allRoutes = remember {
+                            listOf("home", "prospects", "add_prospect", "school", "challenge", "team", "personal_dashboard", "profile")
+                        }
+
                         if (showDeleteConfirm && existingId.isNotBlank()) {
                             AlertDialog(
                                 onDismissRequest = { showDeleteConfirm = false },
-                                title = { Text("টেমপ্লেট ডিলিট নিশ্চিতকরণ") },
-                                text = { Text("আপনি কি নিশ্চিতভাবে \"${tpl.title}\" টেমপ্লেটটি ডিলিট করতে চান?") },
+                                title = { Text("টেমপ্লেট মুছবেন?") },
+                                text = { Text("আপনি কি নিশ্চিতভাবে \"${tpl.title}\" টেমপ্লেটটি মুছে ফেলতে চান?") },
                                 confirmButton = {
                                     Button(
                                         onClick = {
                                             showDeleteConfirm = false
                                             onDeleteTemplate(existingId)
                                             editingTemplate = null
-                                            activeSection = AdminGwenSection.TRAINING_RULES
+                                            activeSection = AdminGwenSection.TEMPLATES_LIST
                                         },
                                         colors = ButtonDefaults.buttonColors(containerColor = FocusDangerRed),
                                         modifier = Modifier.testTag("gwen_tpl_delete_confirm_btn")
                                     ) {
-                                        Text("ডিলিট করুন", color = Color.White)
+                                        Text("মুছে ফেলুন", color = Color.White)
                                     }
                                 },
                                 dismissButton = {
@@ -1097,19 +1242,19 @@ fun AdminGwenDashboardScreen(
                             FocusOutlinedTextField(
                                 value = title,
                                 onValueChange = { title = it },
-                                label = { Text("শিরোনাম (Title)") },
+                                label = { Text("শিরোনাম") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth().testTag("gwen_tpl_editor_title")
                             )
                             FocusOutlinedTextField(
                                 value = body,
                                 onValueChange = { body = it },
-                                label = { Text("বার্তা / নিয়মের বিবরণ (Body)") },
+                                label = { Text("মূল বার্তা / সংলাপের বিবরণ") },
                                 minLines = 3,
                                 maxLines = 6,
                                 modifier = Modifier.fillMaxWidth().testTag("gwen_tpl_editor_body")
                             )
-                            Text("ধরণ (Kind)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            Text("ধরণ", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf("NOTIFICATION" to "নোটিফিকেশন", "EASTER_EGG" to "কার্ড সংলাপ").forEach { (k, lbl) ->
                                     FilterChip(
@@ -1120,7 +1265,66 @@ fun AdminGwenDashboardScreen(
                                     )
                                 }
                             }
-                            Text("টার্গেট জেন্ডার", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            Text("বিভাগ / পরিস্থিতি (ট্রিগার)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                allTriggers.forEach { tr ->
+                                    FilterChip(
+                                        selected = triggerType.equals(tr, true),
+                                        onClick = { triggerType = tr },
+                                        label = { Text(gwenSituationLabelBn(tr), style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    )
+                                }
+                            }
+                            Text("মুড / ভাব", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                allMoods.forEach { m ->
+                                    FilterChip(
+                                        selected = mood.equals(m, true),
+                                        onClick = { mood = m },
+                                        label = { Text(gwenMoodLabelBn(m), style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    )
+                                }
+                            }
+                            Text("সময় (বাংলাদেশ সময়)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                allTimeSlots.forEach { ts ->
+                                    FilterChip(
+                                        selected = timeSlotBdt.equals(ts, true),
+                                        onClick = { timeSlotBdt = ts },
+                                        label = { Text(gwenTimeSlotLabelBn(ts), style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    )
+                                }
+                            }
+                            FocusOutlinedTextField(
+                                value = timeSlotBdt,
+                                onValueChange = { timeSlotBdt = it },
+                                label = { Text("নির্দিষ্ট সময় লিখুন (ঐচ্ছিক, যেমন ০৯:০০)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text("গন্তব্য পেজ", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                allRoutes.forEach { rt ->
+                                    FilterChip(
+                                        selected = targetRoute.equals(rt, true),
+                                        onClick = { targetRoute = rt },
+                                        label = { Text(gwenRouteLabelBn(rt), style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    )
+                                }
+                            }
+                            FocusOutlinedTextField(
+                                value = reasonBn,
+                                onValueChange = { reasonBn = it },
+                                label = { Text("কারণ / কখন পাঠানো হবে (নোট)") },
+                                minLines = 2,
+                                maxLines = 4,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text("টার্গেট লিঙ্গ", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf("ALL" to "সকল", "MALE" to "পুরুষ", "FEMALE" to "নারী").forEach { (g, lbl) ->
                                     FilterChip(
@@ -1131,30 +1335,11 @@ fun AdminGwenDashboardScreen(
                                     )
                                 }
                             }
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FocusOutlinedTextField(
-                                    value = timeSlotBdt,
-                                    onValueChange = { timeSlotBdt = it },
-                                    label = { Text("BDT সময় (যেমন ০৯:০০)") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                FocusOutlinedTextField(
-                                    value = targetRoute,
-                                    onValueChange = { targetRoute = it },
-                                    label = { Text("টার্গেট পেজ (Route)") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            FocusOutlinedTextField(
-                                value = triggerType,
-                                onValueChange = { triggerType = it },
-                                label = { Text("ট্রিগার টাইপ") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
+                            Text(
+                                "লেভেল সীমা (লেভেল ${BangladeshTime.toBengaliDigits(minLevel.toString())} – লেভেল ${BangladeshTime.toBengaliDigits(maxLevel.toString())})",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold
                             )
-                            Text("লেভেল সীমা (L$minLevel - L$maxLevel)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
                                     onClick = {
@@ -1163,7 +1348,7 @@ fun AdminGwenDashboardScreen(
                                     },
                                     modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                                 ) {
-                                    Text("ন্যূনতম লেভেল: ${BangladeshTime.toBengaliDigits(minLevel.toString())}")
+                                    Text("ন্যূনতম: ${BangladeshTime.toBengaliDigits(minLevel.toString())}")
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -1171,7 +1356,7 @@ fun AdminGwenDashboardScreen(
                                     },
                                     modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                                 ) {
-                                    Text("সর্বোচ্চ লেভেল: ${BangladeshTime.toBengaliDigits(maxLevel.toString())}")
+                                    Text("সর্বোচ্চ: ${BangladeshTime.toBengaliDigits(maxLevel.toString())}")
                                 }
                             }
 
@@ -1182,7 +1367,7 @@ fun AdminGwenDashboardScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text("টেমপ্লেট সক্রিয় (Active)", fontWeight = FontWeight.SemiBold)
+                                        Text("টেমপ্লেট সক্রিয়", fontWeight = FontWeight.SemiBold)
                                         Switch(checked = isActive, onCheckedChange = { isActive = it })
                                     }
                                     HorizontalDivider()
@@ -1192,9 +1377,9 @@ fun AdminGwenDashboardScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                            Text("এডমিন অনুমোদিত (Verified)", fontWeight = FontWeight.Bold, color = FocusIncomeGreen)
+                                            Text("অ্যাডমিন অনুমোদিত", fontWeight = FontWeight.Bold, color = FocusIncomeGreen)
                                             Text(
-                                                text = "চালু করলেই কেবল ব্যবহারকারীর কাছে এই নিয়মটি ডেলিভারি হবে।",
+                                                text = "চালু করলেই কেবল ব্যবহারকারীর কাছে এটি পাঠানো হবে।",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -1218,8 +1403,10 @@ fun AdminGwenDashboardScreen(
                                         kind = kind.trim().ifBlank { "NOTIFICATION" },
                                         targetGender = targetGender.trim().ifBlank { "ALL" },
                                         triggerType = triggerType.trim().ifBlank { "DAILY_NUDGE" },
-                                        timeSlotBdt = timeSlotBdt.trim().ifBlank { "09:00" },
+                                        mood = mood.trim().ifBlank { "NORMAL" },
+                                        timeSlotBdt = timeSlotBdt.trim().ifBlank { "ANY" },
                                         targetRoute = targetRoute.trim().ifBlank { "home" },
+                                        reasonBn = reasonBn.trim(),
                                         minLevel = minLevel.toLong(),
                                         maxLevel = maxLevel.coerceAtLeast(minLevel).toLong(),
                                         isActive = isActive,
@@ -1227,7 +1414,7 @@ fun AdminGwenDashboardScreen(
                                     )
                                     onSaveTemplate(updated)
                                     editingTemplate = null
-                                    activeSection = AdminGwenSection.TRAINING_RULES
+                                    activeSection = AdminGwenSection.TEMPLATES_LIST
                                 },
                                 enabled = title.isNotBlank() && body.isNotBlank(),
                                 colors = ButtonDefaults.buttonColors(containerColor = FocusIncomeGreen),
@@ -1252,7 +1439,7 @@ fun AdminGwenDashboardScreen(
                                 ) {
                                     Icon(Icons.Filled.Delete, contentDescription = null, tint = FocusDangerRed)
                                     Spacer(Modifier.width(6.dp))
-                                    Text("টেমপ্লেট ডিলিট করুন", color = FocusDangerRed, fontWeight = FontWeight.Bold)
+                                    Text("টেমপ্লেট মুছে ফেলুন", color = FocusDangerRed, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -1317,8 +1504,8 @@ fun AdminGwenDashboardScreen(
                                     Text("• নিজের বাক্য অনুমোদন: +০.১৫", style = MaterialTheme.typography.bodySmall)
                                     Text("• নিজের বাক্য বাতিল: -০.০৫", style = MaterialTheme.typography.bodySmall)
                                     Text("• নোটিফিকেশন সফল (সময়ের মধ্যে): +০.২০", style = MaterialTheme.typography.bodySmall)
-                                    Text("• বাফার টাইমে সফল (+১৫ মিনিট): +০.১০", style = MaterialTheme.typography.bodySmall)
-                                    Text("• ইগনোর: ০.০০ | ডিসমিস/মিউট: -০.০২", style = MaterialTheme.typography.bodySmall)
+                                    Text("• অতিরিক্ত সময়ে সফল (+১৫ মিনিট): +০.১০", style = MaterialTheme.typography.bodySmall)
+                                    Text("• ইগনোর: -০.০২ | বন্ধ বা মিউট: -০.০২", style = MaterialTheme.typography.bodySmall)
                                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                                     Text(
                                         "বয়সসীমা: ≤১২ বছরে ১০০ • ১৩–১৫ বছরে ১৪০ • ১৬+ বছরে ১৬০",
@@ -1357,7 +1544,7 @@ fun AdminGwenDashboardScreen(
                                 Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(item.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                     Text(
-                                        text = "মুড: ${item.mood} • উৎস: ${item.createdBy}",
+                                        text = "ভাব: ${gwenMoodLabelBn(item.mood)} • উৎস: ${gwenSourceLabelBn(item.createdBy)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -1390,7 +1577,7 @@ fun AdminGwenDashboardScreen(
                                 Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(item.textBn, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                     Text(
-                                        text = "মুড: ${item.mood} • লোকাল খসড়া",
+                                        text = "ভাব: ${gwenMoodLabelBn(item.mood)} • স্থানীয় খসড়া",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -2088,9 +2275,13 @@ fun AdminGwenDashboardScreen(
                         ) {
                             Text(
                                 text = if (savedBackupApiKey.isNotBlank()) {
-                                    "লোকাল API Key যুক্ত আছে • দৈনিক ন্যূনতম ৩০ বার গোয়েন অটো-ট্রেনিং চালু"
+                                    if (isUsingDefaultApiKey) {
+                                        "ডিফল্ট এপিআই কী যুক্ত আছে • দৈনিক স্বয়ংক্রিয় প্রশিক্ষণ চালু"
+                                    } else {
+                                        "সংরক্ষিত এপিআই কী যুক্ত আছে • দৈনিক স্বয়ংক্রিয় প্রশিক্ষণ চালু"
+                                    }
                                 } else {
-                                    "ডিভাইস API Key নেই — সেটিং থেকে যুক্ত করুন"
+                                    "এপিআই কী যুক্ত নেই — সেটিংস থেকে যুক্ত করুন"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (savedBackupApiKey.isNotBlank()) FocusIndigo else FocusDangerRed,
@@ -2115,7 +2306,7 @@ fun AdminGwenDashboardScreen(
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text(
-                                            text = "এখানে আপনার ডিভাইসে সংরক্ষিত লোকাল API Key দিয়ে সরাসরি জেমিনির সাথে গোয়েনের অগ্রগতি, ভুলত্রুটি ও গার্ডিয়ান লাইফ কৌশল নিয়ে কথা বলতে পারবেন। ফাইল যুক্ত করতে '+' আইকনে চাপুন।",
+                                            text = "এখানে সরাসরি জেমিনির সাথে গোয়েনের অগ্রগতি, ভুলত্রুটি ও কাজের কৌশল নিয়ে বাংলায় কথা বলতে পারবেন। ফাইল যুক্ত করতে '+' আইকনে চাপুন।",
                                             style = MaterialTheme.typography.bodyMedium,
                                             modifier = Modifier.padding(14.dp)
                                         )
@@ -2237,7 +2428,7 @@ fun AdminGwenDashboardScreen(
                                                 ) {
                                                     Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                                     Spacer(Modifier.width(4.dp))
-                                                    Text("Retry", color = Color.White)
+                                                    Text("আবার চেষ্টা করুন", color = Color.White)
                                                 }
                                                 OutlinedButton(
                                                     onClick = onRunLocalFallbackChat,
@@ -2294,7 +2485,7 @@ fun AdminGwenDashboardScreen(
                             )
                             if (trainingInstructionMode) {
                                 Text(
-                                    text = "পাঠালেই gwen_local_brain.json-এ যোগ হবে",
+                                    text = "পাঠালেই গোয়েনের স্থানীয় সংরক্ষণাগারে যোগ হবে",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = FocusIncomeGreen,
                                     maxLines = 1,
@@ -2517,7 +2708,7 @@ fun AdminGwenDashboardScreen(
                             FilterChip(
                                 selected = activeSettingsTab == "KEY",
                                 onClick = { activeSettingsTab = "KEY" },
-                                label = { Text("API Key") },
+                                label = { Text("এপিআই কী") },
                                 modifier = Modifier.weight(1f).testTag("api_tab_key")
                             )
                             FilterChip(
@@ -2643,12 +2834,32 @@ fun AdminGwenDashboardScreen(
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Icon(Icons.Filled.Lock, contentDescription = null, tint = FocusOrange)
-                                            Text("ডিরেক্ট Gemini API Key", fontWeight = FontWeight.Bold)
+                                            Text("সরাসরি জেমিনি এপিআই কী", fontWeight = FontWeight.Bold)
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (savedBackupApiKey.isNotBlank()) FocusIncomeGreen.copy(alpha = 0.12f) else FocusOrange.copy(alpha = 0.14f),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = when {
+                                                    savedBackupApiKey.isNotBlank() && isUsingDefaultApiKey ->
+                                                        "অবস্থা: ডিফল্ট (সিস্টেম) এপিআই কী সক্রিয় আছে। চাইলে নিচে নতুন কী দিয়ে পরিবর্তন করতে পারেন।"
+                                                    savedBackupApiKey.isNotBlank() ->
+                                                        "অবস্থা: আপনার সংরক্ষিত কাস্টম এপিআই কী সক্রিয় আছে।"
+                                                    else ->
+                                                        "অবস্থা: কোনো এপিআই কী সংরক্ষিত নেই। অনুগ্রহ করে নিচে আপনার কী লিখে সংরক্ষণ করুন।"
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (savedBackupApiKey.isNotBlank()) FocusIncomeGreen else FocusOrange,
+                                                modifier = Modifier.padding(10.dp)
+                                            )
                                         }
                                         FocusOutlinedTextField(
                                             value = backupKeyInput,
                                             onValueChange = { backupKeyInput = it },
-                                            label = { Text("ব্যাকআপ Gemini API Key") },
+                                            label = { Text("জেমিনি এপিআই কী লিখুন") },
                                             visualTransformation = PasswordVisualTransformation(),
                                             singleLine = true,
                                             modifier = Modifier.fillMaxWidth().testTag("admin_gwen_backup_key_input")
@@ -2714,7 +2925,7 @@ private enum class DialogueCategory(
         situations = setOf("TAP_CURIOUS", "TAP_PLAYFUL", "TAP_ANNOYED", "TAP_SULKY")
     ),
     DRAG_DODGE(
-        titleBn = "ড্র্যাগ ও ডজ",
+        titleBn = "টানা ও সরে যাওয়া",
         icon = Icons.Filled.Refresh,
         tint = FocusOrange,
         defaultSituation = "DRAG_DROP",
@@ -2729,21 +2940,45 @@ private enum class DialogueCategory(
         defaultMood = "ENCOURAGING",
         situations = setOf("FOLLOWUP_DUE", "FOLLOWUP_DONE")
     ),
-    MORNING_IDLE(
-        titleBn = "সকাল ও বিরতি",
+    CHECKIN(
+        titleBn = "চেক-ইন",
         icon = Icons.Filled.History,
         tint = FocusIndigo,
-        defaultSituation = "MORNING_NO_CHECKIN",
+        defaultSituation = "CHECKIN_PUSH",
         defaultMood = "SERIOUS",
-        situations = setOf("MORNING_NO_CHECKIN", "RETURN_AFTER_IDLE", "LONG_SILENCE")
+        situations = setOf("CHECKIN_PUSH", "MORNING_NO_CHECKIN")
+    ),
+    PROSPECT_READING(
+        titleBn = "প্রস্পেক্ট ও পড়াশোনা",
+        icon = Icons.Filled.Info,
+        tint = FocusCyan,
+        defaultSituation = "PROSPECT_GAP",
+        defaultMood = "ENCOURAGING",
+        situations = setOf("PROSPECT_GAP", "READING_REMINDER")
+    ),
+    CELEBRATION(
+        titleBn = "উদযাপন ও উৎসাহ",
+        icon = Icons.Filled.Star,
+        tint = FocusIncomeGreen,
+        defaultSituation = "CELEBRATION",
+        defaultMood = "PROUD",
+        situations = setOf("CELEBRATION", "TASK_COMPLETED")
+    ),
+    MORNING_IDLE(
+        titleBn = "বিরতি ও নীরবতা",
+        icon = Icons.Filled.History,
+        tint = FocusOrange,
+        defaultSituation = "RETURN_AFTER_IDLE",
+        defaultMood = "CURIOUS",
+        situations = setOf("RETURN_AFTER_IDLE", "LONG_SILENCE")
     ),
     GENERAL_TASK(
-        titleBn = "সাধারণ ও কাজ",
+        titleBn = "সাধারণ ও অন্যান্য",
         icon = Icons.Filled.Policy,
         tint = FocusPurple,
         defaultSituation = "GENERAL",
         defaultMood = "NORMAL",
-        situations = setOf("GENERAL", "TASK_COMPLETED")
+        situations = setOf("GENERAL")
     );
 
     fun matches(item: UnifiedAdminDialogue): Boolean {
@@ -2753,7 +2988,9 @@ private enum class DialogueCategory(
             normSits.any { it in situations } ||
                 normSits.none { s ->
                     s in TAP.situations || s in DRAG_DODGE.situations ||
-                        s in FOLLOWUP.situations || s in MORNING_IDLE.situations
+                        s in FOLLOWUP.situations || s in CHECKIN.situations ||
+                        s in PROSPECT_READING.situations || s in CELEBRATION.situations ||
+                        s in MORNING_IDLE.situations
                 }
         } else {
             normSits.any { it in situations }
@@ -2771,6 +3008,8 @@ private data class UnifiedAdminDialogue(
     val reusable: Boolean,
     val targetRoute: String,
     val kind: String,
+    val timeSlotBdt: String = "ANY",
+    val reasonBn: String = "",
     val addedAtMs: Long = 0L
 )
 
@@ -2794,6 +3033,8 @@ private fun buildUnifiedAdminDialogues(
                 reusable = d.reusable,
                 targetRoute = d.targetRoute,
                 kind = d.kind,
+                timeSlotBdt = d.timeSlotBdt.ifBlank { "ANY" },
+                reasonBn = d.reasonBn,
                 addedAtMs = d.updatedAtMs
             )
         }
@@ -2812,6 +3053,8 @@ private fun buildUnifiedAdminDialogues(
                 reusable = d.reusable,
                 targetRoute = d.targetRoute,
                 kind = "SITUATIONAL",
+                timeSlotBdt = d.timeSlotBdt.ifBlank { "ANY" },
+                reasonBn = d.reasonBn,
                 addedAtMs = if (d.addedAtMs > 0L) d.addedAtMs else fallbackDateMs
             )
         }
@@ -2830,6 +3073,8 @@ private fun buildUnifiedAdminDialogues(
                 reusable = true,
                 targetRoute = tp.routeTag.takeIf { it != "all" }.orEmpty(),
                 kind = "TAP",
+                timeSlotBdt = "ANY",
+                reasonBn = "",
                 addedAtMs = fallbackDateMs
             )
         }
@@ -2839,6 +3084,87 @@ private fun buildUnifiedAdminDialogues(
         compareByDescending<UnifiedAdminDialogue> { it.addedAtMs }
             .thenByDescending { it.rawId }
     )
+}
+
+private fun gwenMoodLabelBn(mood: String): String = when (mood.trim().uppercase()) {
+    "NORMAL", "NEUTRAL" -> "স্বাভাবিক"
+    "HAPPY", "JOY" -> "খুশি"
+    "PROUD" -> "গর্বিত"
+    "ENCOURAGING", "MOTIVATED" -> "উৎসাহী"
+    "PLAYFUL" -> "রসিক"
+    "CURIOUS" -> "কৌতূহলী"
+    "SERIOUS" -> "গম্ভীর"
+    "ANNOYED" -> "বিরক্ত"
+    "SULKY", "SAD" -> "অভিমানী"
+    "THINKING" -> "চিন্তাশীল"
+    "CALM" -> "শান্ত"
+    "ALERT" -> "সতর্ক"
+    else -> if (mood.isBlank()) "স্বাভাবিক" else mood
+}
+
+private fun gwenSituationLabelBn(sit: String): String = when (sit.trim().uppercase()) {
+    "GENERAL" -> "সাধারণ"
+    "TAP_CURIOUS" -> "ট্যাপে কৌতূহল"
+    "TAP_PLAYFUL" -> "ট্যাপে রসিকতা"
+    "TAP_ANNOYED" -> "ট্যাপে বিরক্তি"
+    "TAP_SULKY" -> "ট্যাপে অভিমান"
+    "RETURN_AFTER_IDLE" -> "বিরতির পর ফিরে আসা"
+    "DRAG_DROP" -> "টেনে সরানো"
+    "AUTO_DODGE" -> "নিজে সরে যাওয়া"
+    "FOLLOWUP_DUE" -> "ফলোআপ বাকি"
+    "FOLLOWUP_DONE" -> "ফলোআপ সম্পন্ন"
+    "MORNING_NO_CHECKIN" -> "সকালে চেক-ইন বাকি"
+    "CHECKIN_PUSH" -> "চেক-ইন তাগিদ"
+    "PROSPECT_GAP" -> "প্রস্পেক্ট বিরতি"
+    "READING_REMINDER" -> "পড়াশোনার রিমাইন্ডার"
+    "CELEBRATION" -> "উদযাপন"
+    "DAILY_NUDGE" -> "দৈনিক পরামর্শ"
+    "LONG_SILENCE" -> "দীর্ঘ নীরবতা"
+    "TASK_COMPLETED" -> "কাজ সম্পন্ন"
+    "EASTER", "EASTER_EGG" -> "বিশেষ কার্ড"
+    else -> if (sit.isBlank()) "সাধারণ" else sit
+}
+
+private fun gwenRouteLabelBn(route: String): String = when (route.trim().lowercase()) {
+    "home" -> "হোম"
+    "prospects" -> "প্রস্পেক্ট তালিকা"
+    "add_prospect" -> "নতুন প্রস্পেক্ট"
+    "school" -> "লার্নিং স্কুল"
+    "challenge" -> "চ্যালেঞ্জ"
+    "team" -> "টিম"
+    "personal_dashboard" -> "ব্যক্তিগত ড্যাশবোর্ড"
+    "profile" -> "প্রোফাইল"
+    "" -> "কোনো পেজ নয়"
+    else -> route
+}
+
+private fun gwenTimeSlotLabelBn(slot: String): String = when (slot.trim().uppercase()) {
+    "ANY", "" -> "যেকোনো সময়"
+    "MORNING" -> "সকাল"
+    "AFTERNOON" -> "দুপুর ও বিকেল"
+    "EVENING" -> "সন্ধ্যা"
+    "NIGHT" -> "রাত"
+    else -> BangladeshTime.toBengaliDigits(slot.trim())
+}
+
+private fun gwenKindLabelBn(kind: String): String = when (kind.trim().uppercase()) {
+    "SITUATIONAL" -> "পরিস্থিতিভিত্তিক"
+    "TAP" -> "ট্যাপ সংলাপ"
+    "NOTIFICATION" -> "নোটিফিকেশন"
+    "EASTER_EGG" -> "কার্ড সংলাপ"
+    else -> if (kind.isBlank()) "পরিস্থিতিভিত্তিক" else kind
+}
+
+private fun gwenSourceLabelBn(source: String): String = when (source.trim().uppercase()) {
+    "ADMIN" -> "অ্যাডমিন"
+    "GEMINI", "AI" -> "জেমিনি"
+    "GWEN" -> "গোয়েন"
+    "CLOUD" -> "অনলাইন"
+    "LOCAL", "LOCAL_BRAIN" -> "স্থানীয়"
+    "TAP_PHRASE" -> "ট্যাপ সংগ্রহ"
+    "AUTO_TRAIN" -> "স্বয়ংক্রিয় প্রশিক্ষণ"
+    "MANUAL_TRAIN" -> "ম্যানুয়াল প্রশিক্ষণ"
+    else -> if (source.isBlank()) "গোয়েন" else source
 }
 
 @Composable
@@ -3050,12 +3376,12 @@ private fun GwenDailyQuotaCard(
             }
             HorizontalDivider()
             Text(
-                text = "৮০/২০ দৈনিক API কোটা ও ব্যাচ লগ (BDT)",
+                text = "৮০/২০ দৈনিক ব্যবহারের সীমা ও ব্যাচ লগ (বাংলাদেশ সময়)",
                 fontWeight = FontWeight.Bold,
                 color = FocusPurple
             )
             Text(
-                text = "ব্যবহৃত: ${BangladeshTime.toBengaliDigits(quota.todayApiUsed.toString())} / অটো-বাজেট (৮০%): ${BangladeshTime.toBengaliDigits(quota.autoBudget.toString())} / মোট লিমিট: ${BangladeshTime.toBengaliDigits(quota.dailyApiLimit.toString())}",
+                text = "ব্যবহৃত: ${BangladeshTime.toBengaliDigits(quota.todayApiUsed.toString())} / স্বয়ংক্রিয় বরাদ্দ (৮০%): ${BangladeshTime.toBengaliDigits(quota.autoBudget.toString())} / মোট সীমা: ${BangladeshTime.toBengaliDigits(quota.dailyApiLimit.toString())}",
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.SemiBold
             )
@@ -3065,12 +3391,12 @@ private fun GwenDailyQuotaCard(
                 modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(8.dp))
             )
             Text(
-                text = "২০% রিজার্ভ (ম্যানুয়াল ও ডিরেক্ট চ্যাট): ${BangladeshTime.toBengaliDigits(quota.manualReserve.toString())} কল | আজ যোগ হয়েছে: ${BangladeshTime.toBengaliDigits(quota.todayNewWords.toString())} শব্দ, ${BangladeshTime.toBengaliDigits(quota.todayNewSentences.toString())} বাক্য",
+                text = "২০% সংরক্ষিত (ম্যানুয়াল ও সরাসরি আলাপ): ${BangladeshTime.toBengaliDigits(quota.manualReserve.toString())} বার | আজ নতুন বাক্য যুক্ত হয়েছে: ${BangladeshTime.toBengaliDigits(quota.todayNewSentences.toString())}টি",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                text = "শেষ অটো-ট্রেনিং (BDT): ${quota.lastAutoTrainTimeBdt.ifBlank { "আজ এখনো চলেনি" }}",
+                text = "শেষ স্বয়ংক্রিয় প্রশিক্ষণ (বাংলাদেশ সময়): ${quota.lastAutoTrainTimeBdt.ifBlank { "আজ এখনো চলেনি" }}",
                 style = MaterialTheme.typography.labelSmall,
                 color = FocusIndigo
             )
@@ -3082,7 +3408,7 @@ private fun GwenDailyQuotaCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "অটো-ট্রেনিং নোট/ত্রুটি: ${quota.lastAutoTrainError}",
+                        text = "স্বয়ংক্রিয় প্রশিক্ষণ নোট/ত্রুটি: ${quota.lastAutoTrainError}",
                         style = MaterialTheme.typography.bodySmall,
                         color = FocusDangerRed,
                         modifier = Modifier.padding(8.dp)
@@ -3097,7 +3423,7 @@ private fun GwenDailyQuotaCard(
                 FocusOutlinedTextField(
                     value = limitText,
                     onValueChange = { raw -> limitText = raw.filter { it.isDigit() }.take(3) },
-                    label = { Text("দৈনিক API লিমিট (৫–৫০০)") },
+                    label = { Text("দৈনিক ব্যবহারের সীমা (৫–৫০০)") },
                     singleLine = true,
                     modifier = Modifier.weight(1f).testTag("admin_gwen_daily_limit_input")
                 )
@@ -3109,7 +3435,7 @@ private fun GwenDailyQuotaCard(
                     colors = ButtonDefaults.buttonColors(containerColor = FocusPurple),
                     modifier = Modifier.heightIn(min = 48.dp).testTag("admin_gwen_save_limit_btn")
                 ) {
-                    Text("সেভ", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("সংরক্ষণ", color = Color.White, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -3155,7 +3481,7 @@ private fun GwenPointIqAndSuccessCard(
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "বর্তমান রিয়েল IQ (০.০০–১৬০.০০)",
+                            text = "বর্তমান রিয়েল আইকিউ (০.০০–১৬০.০০)",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = FocusCyan
@@ -3174,7 +3500,7 @@ private fun GwenPointIqAndSuccessCard(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Info,
-                            contentDescription = "IQ নিয়মাবলি",
+                            contentDescription = "আইকিউ নিয়মাবলি",
                             tint = FocusIndigo
                         )
                     }
@@ -3202,7 +3528,7 @@ private fun GwenPointIqAndSuccessCard(
             }
         }
 
-        // ২-কলাম মেট্রিক (ক্লিকেবল): সাকসেস রেট ও মোট অর্জিত পয়েন্ট
+        // ২-কলাম মেট্রিক (ক্লিকেবল): সফলতার হার ও মোট অর্জিত পয়েন্ট
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -3216,14 +3542,14 @@ private fun GwenPointIqAndSuccessCard(
                     .clip(RoundedCornerShape(16.dp))
                     .clickable {
                         onMetricClick(
-                            "সাকসেস রেট",
-                            "মোট পাঠানো নোটিফিকেশন: ${BangladeshTime.toBengaliDigits(snapshot.sentNotificationsCount.toString())}\nসফল কাজ: ${BangladeshTime.toBengaliDigits(snapshot.successfulNotificationsCount.toString())}\nবাফার টাইমে সফল: ${BangladeshTime.toBengaliDigits(snapshot.bufferSuccessCount.toString())}\nডিসমিস/মিউট: ${BangladeshTime.toBengaliDigits(snapshot.dismissedMuteCount.toString())}"
+                            "সফলতার হার",
+                            "মোট পাঠানো নোটিফিকেশন: ${BangladeshTime.toBengaliDigits(snapshot.sentNotificationsCount.toString())}\nসফল কাজ: ${BangladeshTime.toBengaliDigits(snapshot.successfulNotificationsCount.toString())}\nঅতিরিক্ত সময়ে সফল: ${BangladeshTime.toBengaliDigits(snapshot.bufferSuccessCount.toString())}\nবন্ধ/মিউট: ${BangladeshTime.toBengaliDigits(snapshot.dismissedMuteCount.toString())}\nইগনোর: ${BangladeshTime.toBengaliDigits(snapshot.ignoredCount.toString())}"
                         )
                     }
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "সাকসেস রেট",
+                        text = "সফলতার হার",
                         style = MaterialTheme.typography.labelMedium,
                         color = FocusIncomeGreen,
                         fontWeight = FontWeight.Bold
@@ -3251,7 +3577,7 @@ private fun GwenPointIqAndSuccessCard(
                     .clickable {
                         onMetricClick(
                             "মোট অর্জিত পয়েন্ট",
-                            "মোট পয়েন্ট: ${BangladeshTime.toBengaliDigits(String.format(java.util.Locale.US, "%.2f", snapshot.totalPoints))}\nফর্মুলা: IQ = মোট পয়েন্ট × ০.১\nবর্তমান IQ: ${GwenAvatarProgressionPolicy.formatIqAdminDecimalBn(snapshot.iqScore)}"
+                            "মোট পয়েন্ট: ${BangladeshTime.toBengaliDigits(String.format(java.util.Locale.US, "%.2f", snapshot.totalPoints))}\nসূত্র: আইকিউ = মোট পয়েন্ট × ০.১\nবর্তমান আইকিউ: ${GwenAvatarProgressionPolicy.formatIqAdminDecimalBn(snapshot.iqScore)}"
                         )
                     }
             ) {
@@ -3269,7 +3595,7 @@ private fun GwenPointIqAndSuccessCard(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "ফর্মুলা: পয়েন্ট × ০.১",
+                        text = "সূত্র: পয়েন্ট × ০.১",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -3277,28 +3603,28 @@ private fun GwenPointIqAndSuccessCard(
             }
         }
 
-        // শেখা শব্দ ও বাক্য সংখ্যার ক্লিকেবল কার্ড
+        // শেখা বাক্য ও প্রতিক্রিয়া সংখ্যার ক্লিকেবল কার্ড
         Card(
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
         ) {
             Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("অর্জিত জ্ঞান ও বাক্য", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                Text("অর্জিত বাক্য ও প্রতিক্রিয়া", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GwenMiniStatTile(
-                        "শেখা শব্দ",
-                        BangladeshTime.toBengaliDigits(snapshot.wordsLearnedCount.toString()),
-                        FocusIndigo,
-                        Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable {
-                            onMetricClick("শেখা শব্দ", "মোট শেখা শব্দ: ${BangladeshTime.toBengaliDigits(snapshot.wordsLearnedCount.toString())}\nপ্রতি শব্দে পয়েন্ট: +০.০১")
-                        }
-                    )
                     GwenMiniStatTile(
                         "শেখা বাক্য",
                         BangladeshTime.toBengaliDigits(snapshot.sentencesLearnedCount.toString()),
                         FocusCyan,
                         Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable {
                             onMetricClick("শেখা বাক্য", "মোট শেখা বাক্য: ${BangladeshTime.toBengaliDigits(snapshot.sentencesLearnedCount.toString())}\nপ্রতি বাক্যে পয়েন্ট: +০.০৫")
+                        }
+                    )
+                    GwenMiniStatTile(
+                        "ইগনোর",
+                        BangladeshTime.toBengaliDigits(snapshot.ignoredCount.toString()),
+                        FocusDangerRed,
+                        Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable {
+                            onMetricClick("ইগনোর", "মোট ইগনোর: ${BangladeshTime.toBengaliDigits(snapshot.ignoredCount.toString())}\nপ্রতি ইগনোরে পয়েন্ট: -০.০২")
                         }
                     )
                 }
@@ -3342,21 +3668,20 @@ private fun GwenMiniStatTile(label: String, value: String, tint: Color, modifier
 @Composable
 private fun GwenIqRulesCard() {
     val rules = listOf(
-        Triple("নতুন শব্দ শেখা", "+০.০১", FocusIncomeGreen),
         Triple("নতুন বাক্য শেখা", "+০.০৫", FocusIncomeGreen),
         Triple("নিজের বাক্য অ্যাডমিন অনুমোদন", "+০.১৫", FocusIncomeGreen),
         Triple("নিজের বাক্য বাতিল", "-০.০৫", FocusDangerRed),
         Triple("নোটিফিকেশন সফল (সময়ের মধ্যে)", "+০.২০", FocusCyan),
-        Triple("বাফার টাইমে সফল (+১৫ মিনিট)", "+০.১০", FocusIndigo),
-        Triple("ইগনোর করলে", "০.০০", Color(0xFF64748B)),
-        Triple("বারবার ডিসমিস বা মিউট", "-০.০২", FocusDangerRed)
+        Triple("অতিরিক্ত সময়ে সফল (+১৫ মিনিট)", "+০.১০", FocusIndigo),
+        Triple("ইগনোর করলে", "-০.০২", FocusDangerRed),
+        Triple("বারবার বন্ধ বা মিউট", "-০.০২", FocusDangerRed)
     )
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("IQ পয়েন্টের নিয়মাবলি", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+            Text("আইকিউ পয়েন্টের নিয়মাবলি", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
             rules.forEach { (title, delta, tint) ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -3461,7 +3786,7 @@ private fun GwenDictionaryWordCard(
                 }
                 Surface(shape = RoundedCornerShape(50), color = FocusPurple.copy(alpha = 0.10f)) {
                     Text(
-                        text = "Role: ${entry.role}",
+                        text = "ভূমিকা: ${entry.role}",
                         style = MaterialTheme.typography.labelSmall,
                         color = FocusPurple,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
@@ -3469,7 +3794,7 @@ private fun GwenDictionaryWordCard(
                 }
                 Surface(shape = RoundedCornerShape(50), color = FocusCyan.copy(alpha = 0.12f)) {
                     Text(
-                        text = "Mood: ${entry.mood}",
+                        text = "ভাব: ${gwenMoodLabelBn(entry.mood)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = FocusCyan,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
@@ -3509,7 +3834,7 @@ private fun GwenVerificationQueueCard(
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = "Admin Verification Queue (${BangladeshTime.toBengaliDigits(queue.size.toString())}টি অপেক্ষমাণ)",
+                text = "যাচাইয়ের তালিকা (${BangladeshTime.toBengaliDigits(queue.size.toString())}টি অপেক্ষমাণ)",
                 fontWeight = FontWeight.Bold,
                 color = FocusOrange
             )
@@ -3532,7 +3857,7 @@ private fun GwenVerificationQueueCard(
                         ) {
                             Text(item.textBn, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
-                                text = "মুড: ${item.mood} • পরিস্থিতি: ${item.allowedSituations.joinToString(", ")}",
+                                text = "ভাব: ${gwenMoodLabelBn(item.mood)} • পরিস্থিতি: ${item.allowedSituations.joinToString(", ") { gwenSituationLabelBn(it) }}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -3586,7 +3911,7 @@ private fun GwenLocalBrainStatusCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "গোয়েন (G.W.E.N) লোকাল ব্রেইন স্ট্যাটাস",
+                    text = "গোয়েনের স্থানীয় সংরক্ষণাগার ও অবস্থা",
                     fontWeight = FontWeight.Bold,
                     color = FocusIndigo,
                     modifier = Modifier.weight(1f)
@@ -3596,7 +3921,7 @@ private fun GwenLocalBrainStatusCard(
                     color = if (hasApiKey) FocusIncomeGreen.copy(alpha = 0.14f) else FocusOrange.copy(alpha = 0.16f)
                 ) {
                     Text(
-                        text = if (hasApiKey) "API যুক্ত" else "API নেই",
+                        text = if (hasApiKey) "সংযোগ প্রস্তুত" else "এপিআই কী নেই",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
                         color = if (hasApiKey) FocusIncomeGreen else FocusOrange,
@@ -3605,23 +3930,24 @@ private fun GwenLocalBrainStatusCard(
                 }
             }
             Text(
-                text = "শেষ ট্রেনিং: ${if (status.lastTrainingEpochMs > 0L) "${status.lastTrainingDateBdt} ${status.lastTrainingTimeBdt} BDT (${status.lastSource})" else "এখনো চলেনি"}",
+                text = "শেষ প্রশিক্ষণ: ${if (status.lastTrainingEpochMs > 0L) "${status.lastTrainingDateBdt} ${status.lastTrainingTimeBdt} (বাংলাদেশ সময়) • ${gwenSourceLabelBn(status.lastSource)}" else "এখনো চলেনি"}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                text = "অটো-ট্রেনিং (লোকাল API): ${status.nextMidnightScheduleBdt.ifBlank { "প্রতি ৪৫ মিনিটে অটো (দৈনিক ৩০+ বার)" }}",
+                text = "স্বয়ংক্রিয় প্রশিক্ষণ: ${status.nextMidnightScheduleBdt.ifBlank { "প্রতি ৪৫ মিনিটে স্বয়ংক্রিয় (দৈনিক ৩০+ বার)" }}",
                 style = MaterialTheme.typography.labelSmall,
                 color = FocusPurple
             )
             HorizontalDivider()
             Text(
-                text = "সর্বশেষ ট্রেনিংয়ে নতুন যোগ — শব্দ: ${BangladeshTime.toBengaliDigits(status.lastAddedWords.toString())} • প্যাটার্ন: ${BangladeshTime.toBengaliDigits(status.lastAddedGrammarPatterns.toString())} • সংলাপ: ${BangladeshTime.toBengaliDigits(status.lastAddedDialogues.toString())} • নোটিফিকেশন: ${BangladeshTime.toBengaliDigits(status.lastAddedNotifications.toString())} • নিয়ম: ${BangladeshTime.toBengaliDigits(status.lastAddedBehaviorRules.toString())} • ডুপ্লিকেট বাদ: ${BangladeshTime.toBengaliDigits(maxOf(lastDuplicatesRemoved, status.lastDuplicatesRemoved).toString())}",
+                text = "সর্বশেষ প্রশিক্ষণে নতুন যোগ — প্যাটার্ন: ${BangladeshTime.toBengaliDigits(status.lastAddedGrammarPatterns.toString())} • সংলাপ: ${BangladeshTime.toBengaliDigits(status.lastAddedDialogues.toString())} • নোটিফিকেশন: ${BangladeshTime.toBengaliDigits(status.lastAddedNotifications.toString())} • নিয়ম: ${BangladeshTime.toBengaliDigits(status.lastAddedBehaviorRules.toString())} • ডুপ্লিকেট বাদ: ${BangladeshTime.toBengaliDigits(maxOf(lastDuplicatesRemoved, status.lastDuplicatesRemoved).toString())}",
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.Medium
             )
+            val savedTotalWithoutWords = counts.grammarPatternsCount + counts.dialoguesCount + counts.notificationsCount + counts.behaviorRulesCount
             Text(
-                text = "মোট সংরক্ষিত ব্রেইন (gwen_local_brain.json): শব্দ ${BangladeshTime.toBengaliDigits(counts.wordsCount.toString())} • প্যাটার্ন ${BangladeshTime.toBengaliDigits(counts.grammarPatternsCount.toString())} • সংলাপ ${BangladeshTime.toBengaliDigits(counts.dialoguesCount.toString())} • নোটিফিকেশন ${BangladeshTime.toBengaliDigits(counts.notificationsCount.toString())} • নিয়ম ${BangladeshTime.toBengaliDigits(counts.behaviorRulesCount.toString())} (মোট ${BangladeshTime.toBengaliDigits(counts.totalCount.toString())})",
+                text = "মোট সংরক্ষিত তথ্য: প্যাটার্ন ${BangladeshTime.toBengaliDigits(counts.grammarPatternsCount.toString())} • সংলাপ ${BangladeshTime.toBengaliDigits(counts.dialoguesCount.toString())} • নোটিফিকেশন ${BangladeshTime.toBengaliDigits(counts.notificationsCount.toString())} • নিয়ম ${BangladeshTime.toBengaliDigits(counts.behaviorRulesCount.toString())} (মোট ${BangladeshTime.toBengaliDigits(savedTotalWithoutWords.toString())})",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -3644,7 +3970,7 @@ private fun GwenLocalBrainStatusCard(
                 onClick = onRunDedupNow,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("admin_gwen_dedup_now_btn")
             ) {
-                Text("ডুপ্লিকেট ও মুড-কনফ্লিক্ট এখনই পরিষ্কার করুন", fontWeight = FontWeight.SemiBold)
+                Text("ডুপ্লিকেট ও ভাব-সংঘাত এখনই পরিষ্কার করুন", fontWeight = FontWeight.SemiBold)
             }
             Button(
                 onClick = onTrainNow,
@@ -3658,11 +3984,11 @@ private fun GwenLocalBrainStatusCard(
                 if (isTrainingRunning) {
                     CircularProgressIndicator(color = Color.White, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))
-                    Text("গোয়েন ট্রেনিং চলছে...", color = Color.White)
+                    Text("গোয়েন প্রশিক্ষণ চলছে...", color = Color.White)
                 } else {
                     Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = Color.White)
                     Spacer(Modifier.width(6.dp))
-                    Text("এখনই ট্রেনিং করাও (Train Now)", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("এখনই প্রশিক্ষণ শুরু করুন", color = Color.White, fontWeight = FontWeight.Bold)
                 }
             }
         }

@@ -26,6 +26,16 @@ object GwenAvatarProgressionPolicy {
     const val TWO_YEARS_DAYS = 730L // ২ বছর = ৭৩০ দিন (৩৬৫ x ২)
     const val ONE_YEAR_DAYS = 365L
 
+    /** গ্লোবাল গোয়েন রিসেট শুরুর তারিখ: ০১/০১/২০২৭ বাংলাদেশ সময় (সকল ব্যবহারকারীর জন্য এক) */
+    val GWEN_RESET_START_DATE: LocalDate = LocalDate.of(2027, 1, 1)
+    val GWEN_RESET_START_EPOCH_MS: Long = GWEN_RESET_START_DATE
+        .atStartOfDay(BangladeshTime.BD_ZONE)
+        .toInstant()
+        .toEpochMilli()
+
+    fun effectiveGlobalStartEpochMs(startedAtMs: Long): Long =
+        maxOf(startedAtMs, GWEN_RESET_START_EPOCH_MS)
+
     data class ReconciledTeamSuccessMetrics(
         val trackedUsersCount: Int,
         val avgContinuityPct: Double,
@@ -79,8 +89,8 @@ object GwenAvatarProgressionPolicy {
             titleBn = "ফিল্ড সহকারী",
             personaSubtitleBn = "মনোবল ও ফলোআপের গতি বাড়ানো সহকারী",
             minMonths = 3,
-            minIq = 60.0,
-            minSuccessPct = 65.0,
+            minIq = 40.0,
+            minSuccessPct = 40.0,
             drawableRes = R.drawable.gwen_level_2
         ),
         GwenLevelDescriptor(
@@ -89,8 +99,8 @@ object GwenAvatarProgressionPolicy {
             titleBn = "সিনিয়র সহকারী",
             personaSubtitleBn = "আত্মবিশ্বাস ও সম্পর্ক যত্নে দক্ষ কৌশলবিদ",
             minMonths = 9,
-            minIq = 75.0,
-            minSuccessPct = 75.0,
+            minIq = 70.0,
+            minSuccessPct = 60.0,
             drawableRes = R.drawable.gwen_level_3
         ),
         GwenLevelDescriptor(
@@ -99,7 +109,7 @@ object GwenAvatarProgressionPolicy {
             titleBn = "সিনিয়র মেন্টর",
             personaSubtitleBn = "Guidance, Willpower, Empowerment ও Nurture-এ পরিপক্ব লিডার",
             minMonths = 15,
-            minIq = 85.0,
+            minIq = 100.0,
             minSuccessPct = 85.0,
             drawableRes = R.drawable.gwen_level_4
         )
@@ -114,11 +124,12 @@ object GwenAvatarProgressionPolicy {
         ageMonthsFallback: Long = 0L,
         nowMs: Long = BangladeshTime.nowEpochMs()
     ): Int {
-        return if (startedAtMs > 0L) {
-            if (nowMs <= startedAtMs) {
+        val globalStartMs = effectiveGlobalStartEpochMs(startedAtMs)
+        return if (globalStartMs > 0L) {
+            if (nowMs <= globalStartMs) {
                 BASE_AGE_YEARS
             } else {
-                val startDate = BangladeshTime.epochToZoned(startedAtMs).toLocalDate()
+                val startDate = BangladeshTime.epochToZoned(globalStartMs).toLocalDate()
                 val nowDate = BangladeshTime.epochToZoned(nowMs).toLocalDate()
                 val elapsedDays = ChronoUnit.DAYS.between(startDate, nowDate).coerceAtLeast(0L)
                 if (elapsedDays <= TWO_YEARS_DAYS) {
@@ -281,9 +292,9 @@ object GwenAvatarProgressionPolicy {
         successRatePct: Double
     ): Int {
         return when {
-            ageMonths >= 15 && iqScore >= 85.0 && successRatePct >= 85.0 -> 4
-            ageMonths >= 9 && iqScore >= 75.0 && successRatePct >= 75.0 -> 3
-            ageMonths >= 3 && iqScore >= 60.0 && successRatePct >= 65.0 -> 2
+            ageMonths >= 15 && iqScore >= 100.0 && successRatePct >= 85.0 -> 4
+            ageMonths >= 9 && iqScore >= 70.0 && successRatePct >= 60.0 -> 3
+            ageMonths >= 3 && iqScore >= 40.0 && successRatePct >= 40.0 -> 2
             else -> 1
         }
     }
@@ -303,8 +314,9 @@ object GwenAvatarProgressionPolicy {
      * শুরু হওয়ার তারিখ (startedAtMs) বা ব্যবহারকারীর জয়েনিং তারিখ থেকে BDT অনুযায়ী পূর্ণ মাস গণনা করে।
      */
     fun computeAgeMonthsFromEpoch(startedAtMs: Long, nowMs: Long = BangladeshTime.nowEpochMs()): Int {
-        if (startedAtMs <= 0L || nowMs <= startedAtMs) return 0
-        val startDate = BangladeshTime.epochToZoned(startedAtMs).toLocalDate()
+        val globalStartMs = effectiveGlobalStartEpochMs(startedAtMs)
+        if (nowMs <= globalStartMs) return 0
+        val startDate = BangladeshTime.epochToZoned(globalStartMs).toLocalDate()
         val nowDate = BangladeshTime.epochToZoned(nowMs).toLocalDate()
         return ChronoUnit.MONTHS.between(startDate, nowDate).toInt().coerceAtLeast(0)
     }

@@ -48,7 +48,9 @@ data class GwenBrainDialogue(
     val addedDateBdt: String = BangladeshTime.todayIso(),
     val targetRoute: String = "",
     val targetId: String = "",
-    val addedAtMs: Long = 0L
+    val addedAtMs: Long = 0L,
+    val timeSlotBdt: String = "ANY",
+    val reasonBn: String = ""
 )
 
 data class GwenBrainNotification(
@@ -1113,43 +1115,57 @@ class GwenLocalBrainStore(
         }
     }
 
+    fun forceClearAllBrainData(resetVersion: Long = BRAIN_RESET_VERSION) = synchronized(lock) {
+        val empty = GwenBrainData()
+        _brain.value = empty
+        _verificationQueue.value = emptyList()
+        _lastDuplicatesRemoved.value = 0
+        writeBrainAtomically(empty)
+        val resetMem = GwenMemoryState(spokenDateBdt = todayIsoProvider())
+        _memory.value = resetMem
+        persistMemoryState(resetMem)
+        persistDeletedDialogueIds(emptySet())
+        val resetStatus = GwenBrainTrainingStatus(
+            totalCounts = empty.counts(),
+            nextMidnightScheduleBdt = _trainingStatus.value.nextMidnightScheduleBdt
+        )
+        _trainingStatus.value = resetStatus
+        persistTrainingStatus(resetStatus)
+        inMemoryPrefs[KEY_BRAIN_RESET_VERSION] = resetVersion.toString()
+        prefs?.edit()?.putLong(KEY_BRAIN_RESET_VERSION, resetVersion)?.apply()
+    }
+
     private fun loadBrainFromDiskOrSeed(): GwenBrainData {
+        val storedVersion = prefs?.getLong(KEY_BRAIN_RESET_VERSION, 0L)
+            ?: inMemoryPrefs[KEY_BRAIN_RESET_VERSION]?.toLongOrNull()
+            ?: 0L
+        if (prefs != null && storedVersion < BRAIN_RESET_VERSION) {
+            val empty = GwenBrainData()
+            writeBrainAtomically(empty)
+            persistMemoryState(GwenMemoryState(spokenDateBdt = todayIsoProvider()))
+            persistDeletedDialogueIds(emptySet())
+            persistTrainingStatus(GwenBrainTrainingStatus(totalCounts = empty.counts()))
+            prefs.edit().putLong(KEY_BRAIN_RESET_VERSION, BRAIN_RESET_VERSION).apply()
+            _lastDuplicatesRemoved.value = 0
+            return empty
+        }
         val parsed = runCatching {
             if (brainFile.exists() && brainFile.length() > 2L) {
                 parseBrainFileJson(brainFile.readText(Charsets.UTF_8))
             } else null
         }.getOrNull()
-        val seeded = defaultSeedBrain(todayIsoProvider())
         if (parsed == null) {
-            writeBrainAtomically(seeded)
-            return seeded
+            val empty = GwenBrainData()
+            writeBrainAtomically(empty)
+            return empty
         }
-        val (dedupedParsed, removedOnLoad) = dedupBrainData(parsed)
-        val deletedIds = loadDeletedDialogueIds()
-        val existingIds = dedupedParsed.dialogues.map { it.id }.toSet()
-        val missingSeedDialogues = seeded.dialogues.filter { it.id !in existingIds && it.id !in deletedIds }
-        val existingRuleIds = dedupedParsed.behaviorRules.map { it.id }.toSet()
-        val missingRules = seeded.behaviorRules.filter { it.id !in existingRuleIds }
-
-        val candidate = if (missingSeedDialogues.isNotEmpty() || missingRules.isNotEmpty() || dedupedParsed.words.isEmpty() || dedupedParsed.grammarPatterns.isEmpty()) {
-            dedupedParsed.copy(
-                words = dedupedParsed.words.ifEmpty { seeded.words },
-                grammarPatterns = dedupedParsed.grammarPatterns.ifEmpty { seeded.grammarPatterns },
-                dialogues = dedupedParsed.dialogues + missingSeedDialogues,
-                behaviorRules = dedupedParsed.behaviorRules + missingRules
-            )
-        } else dedupedParsed
-
-        val (finalData, removedFinal) = if (candidate !== dedupedParsed) {
-            dedupBrainData(candidate)
-        } else {
-            candidate to 0
-        }
-        val totalRemoved = removedOnLoad + removedFinal
-        if (totalRemoved > 0 || finalData != parsed) {
+        // শেখা শব্দ সম্পূর্ণ বাদ দেওয়া হয়েছে — পুরোনো ফাইল থেকে শব্দ মুছে ফেলা হচ্ছে
+        val stripped = if (parsed.words.isNotEmpty()) parsed.copy(words = emptyList()) else parsed
+        val (finalData, removedOnLoad) = dedupBrainData(stripped)
+        if (removedOnLoad > 0 || finalData != parsed) {
             writeBrainAtomically(finalData)
         }
-        _lastDuplicatesRemoved.value = totalRemoved
+        _lastDuplicatesRemoved.value = removedOnLoad
         return finalData
     }
 
@@ -1362,6 +1378,8 @@ class GwenLocalBrainStore(
                         if (d.targetRoute.isNotBlank()) put("targetRoute", d.targetRoute)
                         if (d.targetId.isNotBlank()) put("targetId", d.targetId)
                         if (d.addedAtMs > 0L) put("addedAtMs", d.addedAtMs)
+                        put("timeSlotBdt", d.timeSlotBdt.ifBlank { "ANY" })
+                        if (d.reasonBn.isNotBlank()) put("reasonBn", d.reasonBn)
                     })
                 }
             })
@@ -1481,7 +1499,9 @@ class GwenLocalBrainStore(
                         addedDateBdt = o.optString("addedDateBdt", today),
                         targetRoute = o.optString("targetRoute").trim(),
                         targetId = o.optString("targetId").trim(),
-                        addedAtMs = o.optLong("addedAtMs", 0L)
+                        addedAtMs = o.optLong("addedAtMs", 0L),
+                        timeSlotBdt = o.optString("timeSlotBdt", "ANY").ifBlank { "ANY" },
+                        reasonBn = o.optString("reasonBn").trim()
                     )
                 )
             }
@@ -1664,6 +1684,8 @@ class GwenLocalBrainStore(
         private const val KEY_TRAIN_LAST_SUCCESS = "train_last_success"
         private const val KEY_NEXT_MIDNIGHT_LABEL = "next_midnight_label_bdt"
         private const val KEY_DELETED_DIALOGUE_IDS = "deleted_dialogue_ids"
+        private const val KEY_BRAIN_RESET_VERSION = "brain_reset_epoch_version"
+        const val BRAIN_RESET_VERSION = 2L
 
         @Volatile
         private var instance: GwenLocalBrainStore? = null
@@ -1746,63 +1768,7 @@ class GwenLocalBrainStore(
             )
         }
 
-        fun defaultSeedBrain(todayIso: String = BangladeshTime.todayIso()): GwenBrainData = GwenBrainData(
-            words = listOf(
-                GwenBrainWord("seed_w1", "ধারাবাহিকতা", "প্রতিদিনের ছোট ফলোআপই বড় লক্ষ্য পূরণ করে।", "ENCOURAGING", listOf(SIT_MORNING_NO_CHECKIN, SIT_FOLLOWUP_DUE), todayIso),
-                GwenBrainWord("seed_w2", "আত্মবিশ্বাস", "সৎ আলোচনা ও আত্মবিশ্বাসেই প্রস্পেক্টের আস্থা বাড়ে।", "PROUD", listOf(SIT_FOLLOWUP_DONE), todayIso),
-                GwenBrainWord("seed_w3", "সময়ানুবর্তিতা", "সময়মতো কল দিলে গ্রাহকের চোখে আপনার গুরুত্ব বাড়ে।", "SERIOUS", listOf(SIT_FOLLOWUP_DUE), todayIso)
-            ),
-            grammarPatterns = listOf(
-                GwenBrainGrammarPattern("seed_g1", "{name}, {action} — আমি পাশে আছি!", "ভাই, এখনই প্রথম কলটা দিন — আমি পাশে আছি!", "ENCOURAGING", listOf(SIT_MORNING_NO_CHECKIN), todayIso),
-                GwenBrainGrammarPattern("seed_g2", "{minutes} মিনিট পর মনে পড়ল? চলো {task} সারি।", "১২ মিনিট পর মনে পড়ল? চলো ফলোআপটা সারি।", "CURIOUS", listOf(SIT_RETURN_AFTER_IDLE), todayIso)
-            ),
-            dialogues = listOf(
-                // ১–২ ট্যাপ: CURIOUS
-                GwenBrainDialogue("seed_cur_1", "হুঁ? ডাকলে নাকি? কোনো নতুন প্রস্পেক্টের খবর আছে?", "CURIOUS", SIT_TAP_CURIOUS, listOf(SIT_TAP_CURIOUS), false, todayIso),
-                GwenBrainDialogue("seed_cur_2", "বলো, আজ কার সাথে কথা বলার প্ল্যান করছ?", "CURIOUS", SIT_TAP_CURIOUS, listOf(SIT_TAP_CURIOUS), false, todayIso),
-                GwenBrainDialogue("seed_cur_3", "আমি নোটপ্যাড নিয়েই তৈরি—আজকের টার্গেট কী?", "CURIOUS", SIT_TAP_CURIOUS, listOf(SIT_TAP_CURIOUS), false, todayIso),
-                // ৩–৫ ট্যাপ: PLAYFUL (কখনোই "হাই-ফাইভ!" বা প্রশংসা নয়)
-                GwenBrainDialogue("seed_play_1", "হাহা, সুড়সুড়ি লাগে তো! চলো কাজেও এমন এনার্জি দিই!", "PLAYFUL", SIT_TAP_PLAYFUL, listOf(SIT_TAP_PLAYFUL), false, todayIso),
-                GwenBrainDialogue("seed_play_2", "ওরে বাবা, খেলছ নাকি? আগে একটা কল দিয়ে আসো!", "PLAYFUL", SIT_TAP_PLAYFUL, listOf(SIT_TAP_PLAYFUL), false, todayIso),
-                GwenBrainDialogue("seed_play_3", "থাক থাক, আর খোঁচা দিয়ো না—নোটপ্যাড খুলে বসো!", "PLAYFUL", SIT_TAP_PLAYFUL, listOf(SIT_TAP_PLAYFUL), true, todayIso),
-                // ৬–৯ ট্যাপ: ANNOYED (সম্পূর্ণ রাগ/বিরক্তি লকড — কোনো প্রশংসা শব্দ নেই)
-                GwenBrainDialogue("seed_ann_1", "বিরক্ত করো না তো!", "ANNOYED", SIT_TAP_ANNOYED, listOf(SIT_TAP_ANNOYED), true, todayIso),
-                GwenBrainDialogue("seed_ann_2", "আরে থামো না! ফলোআপের তালিকা দেখছি, মনোযোগ নষ্ট হচ্ছে।", "ANNOYED", SIT_TAP_ANNOYED, listOf(SIT_TAP_ANNOYED), false, todayIso),
-                GwenBrainDialogue("seed_ann_3", "এত খোঁচা দিচ্ছ কেন? এখন কাজের সময়!", "ANNOYED", SIT_TAP_ANNOYED, listOf(SIT_TAP_ANNOYED), false, todayIso),
-                // ১০+ ট্যাপ: SULKY (সম্পূর্ণ অভিমান লকড — কোনো প্রশংসা শব্দ নেই)
-                GwenBrainDialogue("seed_sul_1", "হুম! রাগ করলাম কিন্তু—এখন একটা ফলোআপ শেষ না করা পর্যন্ত কথা বলব না!", "SULKY", SIT_TAP_SULKY, listOf(SIT_TAP_SULKY), false, todayIso),
-                GwenBrainDialogue("seed_sul_2", "একেবারে লাল হয়ে গেলাম! আগে কাজ দেখাও, তারপর মান ভাঙবে।", "SULKY", SIT_TAP_SULKY, listOf(SIT_TAP_SULKY), false, todayIso),
-                GwenBrainDialogue("seed_sul_3", "বিরক্ত করো না তো!", "SULKY", SIT_TAP_SULKY, listOf(SIT_TAP_SULKY), true, todayIso),
-                // ১০+ মিনিট বিরতি শেষে ফেরা
-                GwenBrainDialogue("seed_ret_1", "{minutes} মিনিট পর মনে পড়ল? চলো বাকি কাজটা দেখে নিই।", "CURIOUS", SIT_RETURN_AFTER_IDLE, listOf(SIT_RETURN_AFTER_IDLE), false, todayIso),
-                GwenBrainDialogue("seed_ret_2", "ওহ! {minutes} মিনিট পর ফিরলে—কোনো কল দিয়ে এলে নাকি?", "CURIOUS", SIT_RETURN_AFTER_IDLE, listOf(SIT_RETURN_AFTER_IDLE), false, todayIso),
-                // ড্র্যাগ-ড্রপ
-                GwenBrainDialogue("seed_drag_1", "ওহো, নতুন জায়গাটা বেশ! এখান থেকে সব নজর রাখতে পারব।", "PLAYFUL", SIT_DRAG_DROP, listOf(SIT_DRAG_DROP), false, todayIso),
-                GwenBrainDialogue("seed_drag_2", "উফ, একটু ঘুরিয়ে বসালে! ঠিক আছে, আমি সেট হয়ে গেলাম।", "PLAYFUL", SIT_DRAG_DROP, listOf(SIT_DRAG_DROP), false, todayIso),
-                // অটো-ডজ
-                GwenBrainDialogue("seed_dodge_1", "ওহো, বাটনের ওপর ছিলাম—একটু সরে গেলাম!", "PLAYFUL", SIT_AUTO_DODGE, listOf(SIT_AUTO_DODGE), false, todayIso),
-                GwenBrainDialogue("seed_dodge_2", "জায়গা ছেড়ে দিলাম, নিশ্চিন্তে কাজ করো!", "PLAYFUL", SIT_AUTO_DODGE, listOf(SIT_AUTO_DODGE), false, todayIso),
-                // ফলোআপ বাকি
-                GwenBrainDialogue("seed_due_1", "আজ {due}টি ফলোআপ বাকি আছে—একটা কল দিয়ে শুরু করলে কেমন হয়?", "SERIOUS", SIT_FOLLOWUP_DUE, listOf(SIT_FOLLOWUP_DUE), false, todayIso),
-                GwenBrainDialogue("seed_due_2", "দেরি হলে প্রস্পেক্ট ঠান্ডা হয়ে যাবে—একটা নক দিয়েই দেখো!", "SERIOUS", SIT_FOLLOWUP_DUE, listOf(SIT_FOLLOWUP_DUE), false, todayIso),
-                // ফলোআপ সম্পন্ন — কেবল এখানেই PROUD মুডে প্রশংসা ও "হাই-ফাইভ!" / "সাবাস!" অনুমোদিত
-                GwenBrainDialogue("seed_done_1", "আমি জানতাম তুমি পারবে!", "PROUD", SIT_FOLLOWUP_DONE, listOf(SIT_FOLLOWUP_DONE, "TASK_COMPLETED"), true, todayIso),
-                GwenBrainDialogue("seed_done_2", "সাবাস! রাগ একদম উড়ে গেল—এই গতি ধরে রাখো!", "PROUD", SIT_FOLLOWUP_DONE, listOf(SIT_FOLLOWUP_DONE, "TASK_COMPLETED"), false, todayIso),
-                GwenBrainDialogue("seed_done_3", "হাই-ফাইভ!", "PROUD", SIT_FOLLOWUP_DONE, listOf(SIT_FOLLOWUP_DONE, "TASK_COMPLETED"), true, todayIso),
-                // সকালের চেক-ইন বাকি
-                GwenBrainDialogue("seed_morn_1", "শুভ সকাল! আজকের শুরুটা একটা চেক-ইন দিয়েই হোক?", "ENCOURAGING", SIT_MORNING_NO_CHECKIN, listOf(SIT_MORNING_NO_CHECKIN), false, todayIso),
-                GwenBrainDialogue("seed_morn_2", "সকাল হয়ে গেছে—চেক-ইন দিলে আজকের প্ল্যান সাজিয়ে দেব!", "ENCOURAGING", SIT_MORNING_NO_CHECKIN, listOf(SIT_MORNING_NO_CHECKIN), false, todayIso),
-                // দীর্ঘ নীরবতা
-                GwenBrainDialogue("seed_sil_1", "বেশ চুপচাপ দেখছি! সব ঠিক আছে তো? একটা ছোট ফলোআপ দিয়েই শুরু করি?", "CURIOUS", SIT_LONG_SILENCE, listOf(SIT_LONG_SILENCE), false, todayIso),
-                GwenBrainDialogue("seed_sil_2", "আমি কিন্তু এখানেই আছি—কাজে ফিরলে একসাথে গুছিয়ে নেব।", "CURIOUS", SIT_LONG_SILENCE, listOf(SIT_LONG_SILENCE), false, todayIso)
-            ),
-            notifications = listOf(
-                GwenBrainNotification("seed_n1", "ফলোআপের সময় হয়েছে", "একটি ছোট কলই আজ বড় অগ্রগতি এনে দিতে পারে।", SIT_FOLLOWUP_DUE, listOf(SIT_FOLLOWUP_DUE), "SERIOUS", todayIso)
-            ),
-            behaviorRules = listOf(
-                GwenBrainBehaviorRule("seed_r1", SIT_TAP_SULKY, "IF একটানা ১০ বারের বেশি ট্যাপ THEN অভিমান করে লাল প্রজেকশনে যাও এবং কোনো প্রশংসা বলবে না; কাজ সম্পন্ন হলে শান্ত হও।", "SULKY", listOf(SIT_TAP_SULKY), todayIso),
-                GwenBrainBehaviorRule("seed_r2", SIT_FOLLOWUP_DONE, "IF কল বা ফলোআপ শেষ THEN সাথে সাথে খুশি হয়ে প্রশংসা করো এবং ট্যাপ স্ট্রিক ০ করো।", "PROUD", listOf(SIT_FOLLOWUP_DONE, "TASK_COMPLETED"), todayIso)
-            )
-        )
+        fun defaultSeedBrain(todayIso: String = BangladeshTime.todayIso()): GwenBrainData =
+            GwenBrainData()
     }
 }

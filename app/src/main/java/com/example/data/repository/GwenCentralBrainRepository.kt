@@ -59,7 +59,9 @@ class GwenCentralBrainRepository(context: Context) {
         val successfulNotificationsCount: Long = 0L,
         val bufferSuccessCount: Long = 0L,
         val dismissedMuteCount: Long = 0L,
+        val ignoredCount: Long = 0L,
         val successRatePct: Double = 0.0,
+        val resetEpochVersion: Long = 0L,
         val hologramConfig: HologramConfig = HologramConfig()
     )
 
@@ -105,7 +107,9 @@ class GwenCentralBrainRepository(context: Context) {
         val kind: String = "TAP", // TAP, SITUATIONAL, NOTIFICATION, EASTER_EGG
         val status: String = "approved", // approved, pending, rejected
         val createdBy: String = "ADMIN",
-        val updatedAtMs: Long = 0L
+        val updatedAtMs: Long = 0L,
+        val timeSlotBdt: String = "ANY",
+        val reasonBn: String = ""
     )
 
     data class CentralRule(
@@ -191,7 +195,9 @@ class GwenCentralBrainRepository(context: Context) {
                             successfulNotificationsCount = snap.getLong("successfulNotificationsCount") ?: 0L,
                             bufferSuccessCount = snap.getLong("bufferSuccessCount") ?: 0L,
                             dismissedMuteCount = snap.getLong("dismissedMuteCount") ?: 0L,
+                            ignoredCount = snap.getLong("ignoredCount") ?: 0L,
                             successRatePct = snap.getDouble("successRatePct") ?: 0.0,
+                            resetEpochVersion = snap.getLong("resetEpochVersion") ?: 0L,
                             hologramConfig = HologramConfig(
                                 lightIntensity = (snap.getDouble("holoLightIntensity") ?: 1.0).toFloat(),
                                 lightHeight = (snap.getDouble("holoLightHeight") ?: 1.0).toFloat(),
@@ -291,7 +297,9 @@ class GwenCentralBrainRepository(context: Context) {
                             kind = doc.getString("kind") ?: "TAP",
                             status = doc.getString("status") ?: "approved",
                             createdBy = doc.getString("createdBy") ?: "ADMIN",
-                            updatedAtMs = tsMs
+                            updatedAtMs = tsMs,
+                            timeSlotBdt = doc.getString("timeSlotBdt").orEmpty().ifBlank { "ANY" },
+                            reasonBn = doc.getString("reasonBn").orEmpty()
                         )
                     }.sortedByDescending { it.updatedAtMs }
                     trySend(list)
@@ -570,7 +578,7 @@ class GwenCentralBrainRepository(context: Context) {
                 "quotaDateBdt" to quota.dateBdt.take(20),
                 "iqScore" to iq.iqScore.coerceIn(0.0, 160.0),
                 "totalPoints" to iq.totalPoints.coerceAtLeast(0.0),
-                "wordsLearnedCount" to iq.wordsLearnedCount.coerceAtLeast(0L),
+                "wordsLearnedCount" to 0L,
                 "sentencesLearnedCount" to iq.sentencesLearnedCount.coerceAtLeast(0L),
                 "selfApprovedCount" to iq.selfApprovedCount.coerceAtLeast(0L),
                 "selfRejectedCount" to iq.selfRejectedCount.coerceAtLeast(0L),
@@ -578,11 +586,67 @@ class GwenCentralBrainRepository(context: Context) {
                 "successfulNotificationsCount" to iq.successfulNotificationsCount.coerceAtLeast(0L),
                 "bufferSuccessCount" to iq.bufferSuccessCount.coerceAtLeast(0L),
                 "dismissedMuteCount" to iq.dismissedMuteCount.coerceAtLeast(0L),
+                "ignoredCount" to iq.ignoredCount.coerceAtLeast(0L),
                 "successRatePct" to iq.successRatePct.coerceIn(0.0, 100.0),
+                "resetEpochVersion" to GwenPointIqEngine.CLEAN_RESET_VERSION,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             docRef.set(data, SetOptions.merge()).await()
         }
+    }
+
+    /**
+     * অ্যাডমিনের মাধ্যমে কেবল একবার (resetEpochVersion < targetVersion হলে) গ্লোবাল সংলাপ,
+     * ডিকশনারি, টেমপ্লেট ও ভেরিফিকেশন কিউ মুছে IQ ০ থেকে নতুন শুরু করে।
+     * একবার সম্পন্ন হলে resetEpochVersion = 2 সেট হয়, তাই ভবিষ্যতে অ্যাপ আপডেটে আর কখনো রিসেট হবে না।
+     */
+    suspend fun performOneTimeGlobalCleanResetIfNeeded(
+        targetVersion: Long = GwenPointIqEngine.CLEAN_RESET_VERSION
+    ): Result<Boolean> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        val metaRef = firestore.collection(COL_BRAIN).document(DOC_META)
+        val cloudVersion = runCatching {
+            metaRef.get().await().getLong("resetEpochVersion") ?: 0L
+        }.getOrDefault(0L)
+        if (cloudVersion >= targetVersion) {
+            return Result.success(false)
+        }
+        val res = ensureAdminAndWrite { fs ->
+            val collectionsToClear = listOf(
+                COL_DIALOGUES,
+                COL_DICTIONARY,
+                COL_VERIFICATION_QUEUE,
+                "gwen_templates"
+            )
+            collectionsToClear.forEach { col ->
+                val snap = fs.collection(col).get().await()
+                if (snap.documents.isNotEmpty()) {
+                    snap.documents.chunked(400).forEach { chunk ->
+                        val batch = fs.batch()
+                        chunk.forEach { batch.delete(it.reference) }
+                        batch.commit().await()
+                    }
+                }
+            }
+            val resetData = hashMapOf<String, Any>(
+                "resetEpochVersion" to targetVersion,
+                "iqScore" to 0.0,
+                "totalPoints" to 0.0,
+                "wordsLearnedCount" to 0L,
+                "sentencesLearnedCount" to 0L,
+                "selfApprovedCount" to 0L,
+                "selfRejectedCount" to 0L,
+                "sentNotificationsCount" to 0L,
+                "successfulNotificationsCount" to 0L,
+                "bufferSuccessCount" to 0L,
+                "dismissedMuteCount" to 0L,
+                "ignoredCount" to 0L,
+                "successRatePct" to 0.0,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            fs.collection(COL_BRAIN).document(DOC_META).set(resetData, SetOptions.merge()).await()
+        }
+        return res.map { true }
     }
 
     private fun roundHolo(v: Float): Double =
@@ -651,6 +715,8 @@ class GwenCentralBrainRepository(context: Context) {
                 "kind" to kind,
                 "status" to status,
                 "createdBy" to dialogue.createdBy.trim().ifBlank { "ADMIN" }.take(60),
+                "timeSlotBdt" to dialogue.timeSlotBdt.trim().ifBlank { "ANY" }.take(40),
+                "reasonBn" to dialogue.reasonBn.trim().take(500),
                 "updatedAtMs" to System.currentTimeMillis(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )

@@ -17,9 +17,9 @@ android {
     applicationId = "com.aistudio.focus.krmxvp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 27
+    versionCode = 1
     // Version scheme: 1.0.0 -> 1.0.1 .. 1.0.19 -> 1.1.0 -> 1.1.1 ...
-    versionName = "1.0.6"
+    versionName = "1.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

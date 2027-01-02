@@ -172,9 +172,9 @@ class GwenGeminiTeacherService(
             ব্যবহারকারীদের ঘাটতি:
             $userDeficits
 
-            নির্দেশনা: বাস্তব ডাটা অনুযায়ী বাংলায় JSON উত্তর দিন।
-            গুরুত্বপূর্ণ নিয়ম: ব্যবহারকারীর জন্য কোনো নোটিফিকেশন, টিপস বা হলোগ্রাম সংলাপে (hologramLines) কখনোই গোয়েনের বয়স (যেমন ৭ বছর বা কোনো বয়স) উল্লেখ করবেন না।
-            {"ruleSummaryBn": string, "trainingSummaryBn": string, "templates": [{"kind":"NOTIFICATION|EASTER_EGG","minLevel":1,"maxLevel":4,"targetGender":"ALL|MALE|FEMALE","triggerType":"FOLLOWUP_DUE|CHECKIN_PUSH|PROSPECT_GAP|READING_REMINDER|CELEBRATION|EASTER","timeSlotBdt":"MORNING|AFTERNOON|EVENING|ANY","title":string,"body":string,"targetRoute":"home|prospects|school|personal_dashboard","easterStage":0}], "lexicon": [{"word":string,"meaningBn":string,"usageExampleBn":string,"contextTag":"FOLLOWUP|CHECKIN|READING|TEAM|GENERAL"}], "hologramLines": [{"textBn":"সংক্ষিপ্ত ১-২ লাইনের বাংলা সংলাপ, প্রয়োজনে {name}, {due}, {added} ব্যবহার করতে পারেন","mood":"ANY|HAPPY|ENCOURAGING|SERIOUS|NORMAL|THINKING","routeTag":"all|home|prospects|school|team|personal_dashboard|challenge","timeSlotBdt":"ANY|MORNING|AFTERNOON|EVENING"}]}
+            নির্দেশনা: বাস্তব ডাটা অনুযায়ী সম্পূর্ণ বাংলায় JSON উত্তর দিন। কোনো ইংরেজি বাক্য বা লেবেল ব্যবহার করবেন না।
+            গুরুত্বপূর্ণ নিয়ম: ব্যবহারকারীর জন্য কোনো নোটিফিকেশন, টিপস বা হলোগ্রাম সংলাপে (hologramLines) কখনোই গোয়েনের বয়স উল্লেখ করবেন না। ডিকশনারি বা শেখা শব্দ যুক্ত করবেন না।
+            {"ruleSummaryBn": string, "trainingSummaryBn": string, "templates": [{"kind":"NOTIFICATION|EASTER_EGG","minLevel":1,"maxLevel":4,"targetGender":"ALL|MALE|FEMALE","triggerType":"FOLLOWUP_DUE|CHECKIN_PUSH|PROSPECT_GAP|READING_REMINDER|CELEBRATION|EASTER","timeSlotBdt":"MORNING|AFTERNOON|EVENING|ANY","title":string,"body":string,"targetRoute":"home|prospects|school|personal_dashboard","easterStage":0}], "hologramLines": [{"textBn":"সংক্ষিপ্ত ১-২ লাইনের বাংলা সংলাপ, প্রয়োজনে {name}, {due}, {added} ব্যবহার করতে পারেন","mood":"ANY|HAPPY|ENCOURAGING|SERIOUS|NORMAL|THINKING","routeTag":"all|home|prospects|school|team|personal_dashboard|challenge","timeSlotBdt":"ANY|MORNING|AFTERNOON|EVENING"}]}
         """.trimIndent()
 
         val jsonText = callRestTeacherWithRetry(optionalKey, prompt)
@@ -234,9 +234,9 @@ class GwenGeminiTeacherService(
             বড় ব্যাচ সংখ্যা (অবশ্যই মেনে চলো):
             - "dialogues": ১৫–২০টি পরিস্থিতিভিত্তিক প্রাণবন্ত সংলাপ (প্রতিটিতে অবশ্যই "mood" এবং "allowedSituations" থাকবে!)
             - "notifications": ৫–৮টি বাস্তবসম্মত নোটিফিকেশন
-            - "behavior_rules": ৫–৮টি স্পষ্ট "IF ... THEN ..." আচরণ নিয়ম
+            - "behavior_rules": ৫–৮টি স্পষ্ট "যদি ... তাহলে ..." আচরণ নিয়ম
             - "grammar_patterns": ৫–৮টি স্বাভাবিক বাংলা বাক্যের কাঠামো
-            (ডিকশনারি/শব্দভান্ডার আর শেখাবে না — "new_words" খালি [] রাখো।)
+            (সকল শিরোনাম, বার্তা ও সংলাপ অবশ্যই ১০০% বাংলা ভাষায় লিখবে; ইংরেজি শব্দ বা ডিকশনারি/শেখা শব্দ যুক্ত করবে না।)
 
             কঠোর মুড-লকিং ও ডুপ্লিকেটমুক্ত নিয়ম (সবচেয়ে জরুরি):
             - ব্যবহারকারীর জন্য লেখা কোনো সংলাপ বা নোটিফিকেশনে কখনোই গোয়েনের বয়স উল্লেখ করবে না।
@@ -266,11 +266,11 @@ class GwenGeminiTeacherService(
             }
         """.trimIndent()
 
-        val systemInstruction = "তুমি Gemini — গার্ডিয়ান লাইফ ইন্স্যুরেন্সের FOCUS অ্যাপের অ্যাসিস্ট্যান্ট গোয়েন (ইংরেজিতে G.W.E.N)-এর ভাষা ও ব্যক্তিত্বের শিক্ষক। " +
-            "তোমার একমাত্র কাজ হলো ১টি বড় ব্যাচে একদম স্বাভাবিক, প্রাণবন্ত, ডুপ্লিকেটমুক্ত বাংলায় শুধু বৈধ JSON আউটপুট দেওয়া। " +
-            "কঠোর মুড-লকিং মানো: ANNOYED/SULKY মুডে কখনোই সাবাস/হাই-ফাইভ/বাহ/দারুণ/প্রশংসা দেবে না। " +
-            "কখনোই গোয়েনের বয়স প্রকাশ করবে না। ডিকশনারি শব্দ শেখাবে না (new_words খালি [] রাখো)। " +
-            "JSON-এ অবশ্যই grammar_patterns, dialogues (15-20, allowedSituations সহ), notifications (5-8), এবং behavior_rules (5-8, IF->THEN) থাকবে।"
+        val systemInstruction = "তুমি জেমিনি — গার্ডিয়ান লাইফ ইন্স্যুরেন্সের ফোকাস অ্যাপের সহচর গোয়েনের ভাষা ও ব্যক্তিত্বের শিক্ষক। " +
+            "তোমার একমাত্র কাজ হলো ১টি বড় ব্যাচে একদম স্বাভাবিক, প্রাণবন্ত, ডুপ্লিকেটমুক্ত ১০০% বাংলায় শুধু বৈধ JSON আউটপুট দেওয়া। " +
+            "কঠোর মুড-লকিং মানো: রাগ বা অভিমানের মুডে কখনোই সাবাস/হাই-ফাইভ/বাহ/দারুণ/প্রশংসা দেবে না। " +
+            "কখনোই গোয়েনের বয়স প্রকাশ করবে না। শেখা শব্দ বা ডিকশনারি কখনোই যুক্ত করবে না। " +
+            "JSON-এ অবশ্যই grammar_patterns, dialogues (১৫-২০টি, allowedSituations সহ), notifications (৫-৮টি), এবং behavior_rules (৫-৮টি) থাকবে।"
 
         val rawJson = callRestTeacherWithRetry(
             apiKey = apiKey,
